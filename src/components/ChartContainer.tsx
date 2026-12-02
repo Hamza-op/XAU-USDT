@@ -27,7 +27,9 @@ import {
   computeCandlePolarity,
   computePreservedLogicalRange,
   formatCompactUsd,
+  RollingMedian3,
   stepAdaptiveSmoothClose,
+  stepStableLeadClose,
   stepTurboCandleClose,
 } from '../utils/engine';
 import { Crosshair, Flame, Layers, Target } from 'lucide-react';
@@ -40,7 +42,8 @@ export interface ChartContainerRef {
     activePeers: number,
     totalPeers: number,
     isDivergence: boolean,
-    preMove?: { direction: 'LONG' | 'SHORT' | 'NEUTRAL'; strength: number; reason: string }
+    preMove?: { direction: 'LONG' | 'SHORT' | 'NEUTRAL'; strength: number; reason: string },
+    atr1m?: number
   ) => void;
   updatePriceLines: (currentPrice: number, delayedPrice: number) => void;
   updateLiquidity: (liquidity: LiquidityState, showLiquidity?: boolean) => void;
@@ -89,7 +92,7 @@ export const ChartContainer = memo(
         symbol,
         candles: initialCandles,
         lagSeconds,
-        renderMode = 'turbo',
+        renderMode = 'stable',
         showTradeRoyaleGhost = true,
         onToggleRenderMode,
         onToggleGhostLine,
@@ -164,6 +167,8 @@ export const ChartContainer = memo(
       const lastPreMoveTextRef = useRef<string>('');
       const lastDirectTurboCommitMsRef = useRef<number>(0);
       const lastOhlcDomUpdateMsRef = useRef<number>(0);
+      const atr1mRef = useRef<number>(1.0);
+      const medianFilterRef = useRef<RollingMedian3>(new RollingMedian3());
       const renderModeRef = useRef<RenderMode>(renderMode);
       renderModeRef.current = renderMode;
       const showGhostRef = useRef<boolean>(showTradeRoyaleGhost);
@@ -926,6 +931,7 @@ export const ChartContainer = memo(
         lastRenderedHighRef.current = -1;
         lastRenderedLowRef.current = -1;
         smoothDisplayedCloseRef.current = 0;
+        medianFilterRef.current.reset();
         if (bookPressureRef.current) {
           bookPressureRef.current.textContent = 'BID 50%';
         }
@@ -1043,8 +1049,12 @@ export const ChartContainer = memo(
           activePeers: number,
           totalPeers: number,
           isDivergence: boolean,
-          preMove?: { direction: 'LONG' | 'SHORT' | 'NEUTRAL'; strength: number; reason: string }
+          preMove?: { direction: 'LONG' | 'SHORT' | 'NEUTRAL'; strength: number; reason: string },
+          atr1m?: number
         ) => {
+          if (typeof atr1m === 'number' && atr1m > 0) {
+            atr1mRef.current = atr1m;
+          }
           const erPct = Math.round(er * 100);
           const erTxt = `ER ${erPct}%`;
           if (erBadgeRef.current && erTxt !== lastErTextRef.current) {
@@ -1346,8 +1356,8 @@ export const ChartContainer = memo(
             if (!res || !res.priceRange) return res;
             const minVal = res.priceRange.minValue;
             const maxVal = res.priceRange.maxValue;
-            const span = Math.max(isGoldSymbol(symbolRef.current) ? 2.8 : 45, maxVal - minVal);
-            const pad = span * 0.08;
+            const span = Math.max(isGoldSymbol(symbolRef.current) ? 4.5 : 45, maxVal - minVal);
+            const pad = span * 0.13;
             return {
               ...res,
               priceRange: {
@@ -1503,13 +1513,29 @@ export const ChartContainer = memo(
           const bodyOnly = noWicksRef.current;
           const snapEps = isGold ? 0.01 : 0.25;
           const breakoutThreshold = isGold ? 0.08 : 18;
-          const fastTauMs = isGold ? 28 : 30;
-          const calmTauMs = isGold ? 115 : 100;
-          const polarityDeadband = isGold ? 0.06 : 1.5;
+          const fastTauMs = isGold ? 55 : 30;
+          const calmTauMs = isGold ? 185 : 100;
+          const polarityDeadband =
+            renderModeRef.current === 'stable'
+              ? isGold
+                ? Math.max(0.10, Math.min(0.25, atr1mRef.current * 0.08))
+                : 2.0
+              : isGold
+              ? 0.06
+              : 1.5;
 
           const nextClose =
             isNewBar || smoothDisplayedCloseRef.current <= 0
               ? target.close
+              : renderModeRef.current === 'stable'
+              ? stepStableLeadClose(
+                  smoothDisplayedCloseRef.current,
+                  target.close,
+                  target.open,
+                  dtMs,
+                  atr1mRef.current,
+                  isGold
+                )
               : renderModeRef.current === 'turbo'
               ? stepTurboCandleClose(
                   smoothDisplayedCloseRef.current,
@@ -1703,16 +1729,20 @@ export const ChartContainer = memo(
           }
 
           const existing = smoothTargetCandleRef.current;
+          const useMedian = renderModeRef.current !== 'turbo';
           if (!existing || existing.time !== c.time) {
-            smoothTargetCandleRef.current = { ...c };
+            medianFilterRef.current.reset();
+            const filteredClose = useMedian ? medianFilterRef.current.push(c.close) : c.close;
+            smoothTargetCandleRef.current = { ...c, close: filteredClose };
             // Snap cleanly on new 1m candle open
-            smoothDisplayedCloseRef.current = c.close;
+            smoothDisplayedCloseRef.current = filteredClose;
             smoothLastFrameMsRef.current = performance.now();
           } else {
+            const filteredClose = useMedian ? medianFilterRef.current.push(c.close) : c.close;
             existing.open = c.open;
             existing.high = c.high;
             existing.low = c.low;
-            existing.close = c.close;
+            existing.close = filteredClose;
             existing.volume = c.volume;
           }
 
@@ -1931,15 +1961,17 @@ export const ChartContainer = memo(
                 type="button"
                 data-testid="toggle-render-mode-btn"
                 onClick={onToggleRenderMode}
-                aria-pressed={renderMode === 'turbo'}
-                title="Toggle 0ms Direct-Snap Turbo Renderer vs Smooth Damping (Hotkey: T)"
+                aria-pressed={renderMode === 'stable'}
+                title="Cycle Render Mode: STABLE (Anti-Jump Lead) → SMOOTH → RAW 0ms (Hotkey: T)"
                 className={`pointer-events-auto inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-extrabold tracking-wide transition-colors cursor-pointer ${
-                  renderMode === 'turbo'
+                  renderMode === 'stable'
                     ? 'bg-emerald-500/20 border-emerald-400/50 text-[#00E599] hover:bg-emerald-500/30'
-                    : 'bg-white/5 border-white/15 text-slate-300 hover:text-white hover:bg-white/10'
+                    : renderMode === 'smooth'
+                    ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-300 hover:bg-cyan-500/30'
+                    : 'bg-amber-500/20 border-amber-400/50 text-amber-300 hover:bg-amber-500/30'
                 }`}
               >
-                {renderMode === 'turbo' ? 'TURBO 0ms' : 'SMOOTH'}
+                {renderMode === 'stable' ? 'STABLE' : renderMode === 'smooth' ? 'SMOOTH' : 'RAW 0ms'}
               </button>
             )}
             {onToggleGhostLine && (

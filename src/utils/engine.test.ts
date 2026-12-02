@@ -1211,5 +1211,37 @@ test('computePreMoveLead detects L5 OFI + peer lead and ExtremeTickGlitchGuard b
   assert.equal(guard.check(3638.2, 3630.0, t0 + 120, true, 70), true);
 });
 
+test('RollingMedian3 eliminates single-tick spike teleports and stepStableLeadClose glides smoothly without overshoot', async () => {
+  const { RollingMedian3, stepStableLeadClose, loadPersistedSession, SESSION_STORAGE_KEY } = await import('./engine');
+
+  const med = new RollingMedian3();
+  assert.equal(med.push(3630.0), 3630.0);
+  assert.equal(med.push(3630.1), 3630.05);
+  // Single-tick +$3.00 spike is rejected by median
+  assert.equal(med.push(3633.0), 3630.1);
+  // Real 3-tick breakout tracks cleanly
+  assert.equal(med.push(3633.1), 3633.0);
+
+  // Deadband holds rock-solid against $0.03 micro-chatter
+  assert.equal(stepStableLeadClose(3630.0, 3630.03, 3629.5, 16.67, 1.0, true), 3630.0);
+
+  // Expanding breakout glides fast without overshoot
+  let cur = 3630.0;
+  for (let i = 0; i < 8; i++) {
+    cur = stepStableLeadClose(cur, 3631.5, 3629.5, 16.67, 1.0, true);
+    assert.ok(cur > 3630.0 && cur <= 3631.5);
+  }
+  assert.ok(cur > 3631.3, `Expected fast settle >3631.3, got ${cur}`);
+
+  // Legacy saved renderMode: 'turbo' without renderModeVersion: 2 upgrades to 'stable'
+  const legacySession = JSON.stringify({
+    updatedAt: Date.now(),
+    config: { symbol: 'XAUUSDT', lagSeconds: 0, gapThreshold: 2.0, min3sVolume: 25000, activeFeed: 'spot', renderMode: 'turbo' },
+  });
+  const migrated = loadPersistedSession({ getItem: (k: string) => (k === SESSION_STORAGE_KEY ? legacySession : null) });
+  assert.equal(migrated?.config.renderMode, 'stable');
+  assert.equal(migrated?.config.renderModeVersion, 2);
+});
+
 
 

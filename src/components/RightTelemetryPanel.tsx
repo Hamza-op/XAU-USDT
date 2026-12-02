@@ -417,18 +417,24 @@ export const RightTelemetryPanel: React.FC<RightTelemetryPanelProps> = memo(({
             <div className="grid grid-cols-2 gap-1.5 text-[9px] font-bold">
               <button
                 type="button"
-                onClick={() =>
-                  onChangeConfig({
-                    renderMode: config.renderMode === 'smooth' ? 'turbo' : 'smooth',
-                  })
-                }
+                onClick={() => {
+                  const cur = config.renderMode || 'stable';
+                  const next = cur === 'stable' ? 'smooth' : cur === 'smooth' ? 'turbo' : 'stable';
+                  onChangeConfig({ renderMode: next });
+                }}
                 className={`py-1 px-2 rounded border transition-colors ${
-                  config.renderMode !== 'smooth'
+                  (config.renderMode || 'stable') === 'stable'
                     ? 'bg-emerald-500/20 border-emerald-400/50 text-[#00E599]'
-                    : 'bg-[#06080D] border-white/10 text-slate-400'
+                    : config.renderMode === 'smooth'
+                    ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-300'
+                    : 'bg-amber-500/20 border-amber-400/50 text-amber-300'
                 }`}
               >
-                {config.renderMode !== 'smooth' ? 'RENDER: TURBO 0ms' : 'RENDER: SMOOTH'}
+                {(config.renderMode || 'stable') === 'stable'
+                  ? 'RENDER: STABLE'
+                  : config.renderMode === 'smooth'
+                  ? 'RENDER: SMOOTH'
+                  : 'RENDER: RAW 0ms'}
               </button>
               <button
                 type="button"

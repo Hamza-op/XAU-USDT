@@ -564,8 +564,9 @@ export default function App() {
         configRef.current = merged;
         setConfig(merged);
       } else if (e.key === 't' || e.key === 'T') {
-        const nextMode = configRef.current.renderMode === 'smooth' ? 'turbo' : 'smooth';
-        const merged = { ...configRef.current, renderMode: nextMode as 'turbo' | 'smooth' };
+        const cur = configRef.current.renderMode || 'stable';
+        const nextMode = cur === 'stable' ? 'smooth' : cur === 'smooth' ? 'turbo' : 'stable';
+        const merged = { ...configRef.current, renderMode: nextMode as 'stable' | 'smooth' | 'turbo' };
         configRef.current = merged;
         setConfig(merged);
       } else if (e.key === 'l' || e.key === 'L') {
@@ -1000,7 +1001,8 @@ export default function App() {
             micro.consensus.activePeerCount,
             micro.consensus.totalPeerCount,
             micro.consensus.isSingleVenueDivergence,
-            micro.preMoveLead
+            micro.preMoveLead,
+            micro.atr1m
           );
           headerRef.current?.updateEdgeTelemetry?.(
             micro.tradeRoyaleEdgeUsd,
@@ -1154,11 +1156,13 @@ export default function App() {
             symbol={config.symbol}
             candles={candleManagerRef.current.getCandles()}
             lagSeconds={config.lagSeconds}
-            renderMode={config.renderMode || 'turbo'}
+            renderMode={config.renderMode || 'stable'}
             showTradeRoyaleGhost={config.showTradeRoyaleGhost !== false}
-            onToggleRenderMode={() =>
-              handleConfigChange({ renderMode: configRef.current.renderMode === 'smooth' ? 'turbo' : 'smooth' })
-            }
+            onToggleRenderMode={() => {
+              const cur = configRef.current.renderMode || 'stable';
+              const nextMode = cur === 'stable' ? 'smooth' : cur === 'smooth' ? 'turbo' : 'stable';
+              handleConfigChange({ renderMode: nextMode });
+            }}
             onToggleGhostLine={() =>
               handleConfigChange({ showTradeRoyaleGhost: configRef.current.showTradeRoyaleGhost === false })
             }

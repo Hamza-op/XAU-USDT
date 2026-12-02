@@ -36,7 +36,7 @@ export function hasLiquidityOverlay(_symbol: MarketSymbol): boolean {
 
 export type SignalType = 'NEUTRAL' | 'LONG' | 'SHORT' | 'TAKE_PROFIT' | 'FAKEOUT';
 
-export type RenderMode = 'turbo' | 'smooth';
+export type RenderMode = 'stable' | 'smooth' | 'turbo';
 
 export type FakeoutReason =
   | 'SINGLE_VENUE'
@@ -204,7 +204,8 @@ export interface TerminalConfig {
   activeFeed: 'spot' | 'futures';
   showLiquidity?: boolean; // default true
   liquidityTfFilter?: 'ALL' | LiquidityTimeframe; // default 'ALL'
-  renderMode?: RenderMode; // default 'turbo'
+  renderMode?: RenderMode; // default 'stable'
+  renderModeVersion?: number; // 2 = 'stable' default migration
   antiFakeoutShield?: boolean; // default true
   adaptiveAtrThreshold?: boolean; // default true
   showTradeRoyaleGhost?: boolean; // default true

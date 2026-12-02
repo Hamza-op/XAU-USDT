@@ -86,6 +86,7 @@ export const UnifiedHeader = memo(
       const liveFastPriceRef = useRef<number>(currentPrice);
       const liveFastGapRef = useRef<number>(signalState.unpricedGap);
       const liveFastLatencyRef = useRef<number>(exchangeLatencyMs);
+      const lastPriceDomMsRef = useRef<number>(0);
       const lastClosingUiRef = useRef<boolean>(false);
 
       if (currentPrice > 0 && liveFastPriceRef.current === 0) {
@@ -96,8 +97,14 @@ export const UnifiedHeader = memo(
       useImperativeHandle(ref, () => ({
         updateInstantReadout: (price: number, gap: number, latencyMs: number) => {
           if (price > 0) {
+            const prevPrice = liveFastPriceRef.current;
             liveFastPriceRef.current = price;
-            if (priceSpanRef.current) {
+            const nowMs = Date.now();
+            if (
+              priceSpanRef.current &&
+              (Math.abs(price - prevPrice) >= 0.25 || nowMs - lastPriceDomMsRef.current >= 33)
+            ) {
+              lastPriceDomMsRef.current = nowMs;
               priceSpanRef.current.textContent = formatFastUsdPrice(price);
             }
           }

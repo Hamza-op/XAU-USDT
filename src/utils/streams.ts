@@ -636,6 +636,7 @@ export class MarketStreamManager {
   private lastAskDepth5: number = 0;
   private lastRealTradeLocalMs: number = 0;
   private lastLivePriceTickLocalMs: number = 0;
+  private lastAcceptedExchangeTimeMs: number = 0;
   private lastSpotSocketMsgLocalMs: number[] = [0, 0, 0, 0];
   private lastFuturesSocketMsgLocalMs: number = 0;
 
@@ -687,6 +688,7 @@ export class MarketStreamManager {
     this.lastAskQty = 0;
     this.lastBidDepth5 = 0;
     this.lastAskDepth5 = 0;
+    this.lastAcceptedExchangeTimeMs = 0;
     this.lastRealTradeLocalMs = 0;
     this.lastSpotAggTradeId = 0;
     this.lastSpotBookUpdateId = 0;
@@ -694,6 +696,7 @@ export class MarketStreamManager {
     this.lastFuturesAggTradeId = 0;
     this.lastFuturesBookUpdateId = 0;
     this.endpointRotationIdx = 0;
+    this.lastAcceptedExchangeTimeMs = 0;
     this.lastLivePriceTickLocalMs = Date.now();
 
     if (this.manualSimulationOverride) {
@@ -768,6 +771,7 @@ export class MarketStreamManager {
     this.lastAskPrice = 0;
     this.lastBidDepth5 = 0;
     this.lastAskDepth5 = 0;
+    this.lastAcceptedExchangeTimeMs = 0;
 
     this.spotSockets.forEach((ws, idx) => {
       if (ws) {
@@ -995,6 +999,13 @@ export class MarketStreamManager {
     source: 'spot' | 'futures'
   ): void {
     if (!isValidBboSpread(bidPrice, askPrice)) return;
+    if (
+      exchangeTimeMs > 0 &&
+      this.lastAcceptedExchangeTimeMs > 0 &&
+      exchangeTimeMs < this.lastAcceptedExchangeTimeMs - 15
+    ) {
+      return;
+    }
 
     if (bidDepth5 > 0) this.lastBidDepth5 = bidDepth5;
     if (askDepth5 > 0) this.lastAskDepth5 = askDepth5;
@@ -1047,6 +1058,9 @@ export class MarketStreamManager {
     }
 
     if (leadPrice > 0 && !this.isGlitchOutlier(leadPrice, localNow)) {
+      if (exchangeTimeMs > this.lastAcceptedExchangeTimeMs) {
+        this.lastAcceptedExchangeTimeMs = exchangeTimeMs;
+      }
       this.lastKnownPrice = leadPrice;
       if (source === 'futures') {
         this.lastFuturesPrice = leadPrice;
@@ -1159,12 +1173,22 @@ export class MarketStreamManager {
     }
 
     if (this.isGlitchOutlier(parsed.price, localNow)) return;
-    this.lastKnownPrice = parsed.price;
+    const isStaleTrade =
+      parsed.exchangeTimeMs > 0 &&
+      this.lastAcceptedExchangeTimeMs > 0 &&
+      parsed.exchangeTimeMs < this.lastAcceptedExchangeTimeMs - 15;
+    if (!isStaleTrade) {
+      if (parsed.exchangeTimeMs > this.lastAcceptedExchangeTimeMs) {
+        this.lastAcceptedExchangeTimeMs = parsed.exchangeTimeMs;
+      }
+      this.lastKnownPrice = parsed.price;
+    }
+    const emitPrice = isStaleTrade && this.lastKnownPrice > 0 ? this.lastKnownPrice : parsed.price;
     this.lastRealTradeLocalMs = localNow;
     this.lastLivePriceTickLocalMs = localNow;
     this.callbacks.onTradeTick(
       parsed.timeMs,
-      parsed.price,
+      emitPrice,
       parsed.qty,
       parsed.isBuyerMaker,
       'spot',
@@ -1337,13 +1361,23 @@ export class MarketStreamManager {
             this.lastSpotAggTradeId = parsed.tradeId;
           }
           if (this.isGlitchOutlier(parsed.price, localNow)) return;
-          this.lastKnownPrice = parsed.price;
-          this.lastFuturesPrice = parsed.price;
+          const isStaleTrade =
+            parsed.exchangeTimeMs > 0 &&
+            this.lastAcceptedExchangeTimeMs > 0 &&
+            parsed.exchangeTimeMs < this.lastAcceptedExchangeTimeMs - 15;
+          if (!isStaleTrade) {
+            if (parsed.exchangeTimeMs > this.lastAcceptedExchangeTimeMs) {
+              this.lastAcceptedExchangeTimeMs = parsed.exchangeTimeMs;
+            }
+            this.lastKnownPrice = parsed.price;
+          }
+          const emitPrice = isStaleTrade && this.lastKnownPrice > 0 ? this.lastKnownPrice : parsed.price;
+          this.lastFuturesPrice = emitPrice;
           this.lastRealTradeLocalMs = localNow;
           this.lastLivePriceTickLocalMs = localNow;
           this.callbacks.onTradeTick(
             parsed.timeMs,
-            parsed.price,
+            emitPrice,
             parsed.qty,
             parsed.isBuyerMaker,
             'futures',
