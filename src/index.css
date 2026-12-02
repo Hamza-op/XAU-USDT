@@ -1,0 +1,41 @@
+@import "tailwindcss";
+
+@layer base {
+  body {
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  }
+  
+  .font-mono {
+    font-family: 'JetBrains Mono', monospace;
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" on, "zero" on;
+  }
+}
+
+.flash-green {
+  box-shadow: inset 0 0 0 2px #00E599, inset 0 0 24px rgba(0, 229, 153, 0.18);
+}
+
+.flash-red {
+  box-shadow: inset 0 0 0 2px #FF2A55, inset 0 0 24px rgba(255, 42, 85, 0.18);
+}
+
+.flash-amber {
+  box-shadow: inset 0 0 0 2px #FFB800, inset 0 0 24px rgba(255, 184, 0, 0.18);
+}
+
+/* Custom scrollbars */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: #07090E;
+}
+::-webkit-scrollbar-thumb {
+  background: #1e2638;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #2b374e;
+}

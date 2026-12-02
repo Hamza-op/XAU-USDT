@@ -1,0 +1,8 @@
+{
+  "name": "BTC/USDT ZERO-LAG ARENA SNIPER",
+  "description": "Ultra-low-latency 1-minute BTC/USDT early-warning terminal with zero-hop WebSockets, unpriced gap detection, and peripheral audio/visual alerts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,1054 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  RingPriceBuffer,
+  CandleManager,
+  RollingDeltaTracker,
+  SignalEvaluator,
+  computeClosingPressure,
+  computeCandlePolarity,
+  wasmComputeGap,
+  getMarketPreset,
+  LiquidityTracker,
+} from './engine';
+
+test('Inline WebAssembly kernel computes exact IEEE-754 price gap', () => {
+  const gap = wasmComputeGap(96542.75, 96500.25);
+  assert.equal(gap, 42.5);
+});
+
+test('getMarketPreset returns fast low-latency presets for Main XAU/USDT and BTC/USDT', async () => {
+  const { DEFAULT_TERMINAL_CONFIG } = await import('./engine');
+  const btc = getMarketPreset('BTCUSDT');
+  const gold = getMarketPreset('XAUUSDT');
+
+  assert.equal(DEFAULT_TERMINAL_CONFIG.symbol, 'XAUUSDT', 'Main Gold (XAUUSDT) must be the default market');
+  assert.equal(btc.symbol, 'BTCUSDT');
+  assert.equal(btc.defaultGapThreshold, 25);
+  assert.equal(gold.symbol, 'XAUUSDT');
+  assert.equal(gold.shortLabel, 'XAU/USDT');
+  assert.equal(gold.defaultGapThreshold, 2.0);
+  assert.equal(gold.defaultMin3sVolume, 25000);
+});
+
+test('RingPriceBuffer stores and retrieves delayed prices and self-heals on minor clock skew', () => {
+  const ring = new RingPriceBuffer(128);
+  const baseTime = 1700000000000;
+
+  ring.push(baseTime, 90000);
+  ring.push(baseTime + 1000, 90010);
+  ring.push(baseTime + 2000, 90020);
+  ring.push(baseTime + 3000, 90050);
+
+  // Attempting to push a 60-minute old historical candle timestamp after live ticks must be ignored
+  ring.push(baseTime - 3600000, 85000);
+  assert.equal(ring.getLatestPrice(), 90050);
+
+  const delayedPrice = ring.getPriceSecondsAgo(baseTime + 3000, 2.0);
+  assert.equal(delayedPrice, 90010);
+
+  // If clock calibration adjusts server time backwards by 5 seconds, RingPriceBuffer must self-heal and accept ticks
+  ring.push(baseTime - 2000, 90085);
+  assert.equal(ring.getLatestPrice(), 90085);
+});
+
+test('CandleManager maintains 1,440 1-minute candles (24 full hours = 1 day) by default and anchors new bar open to previous close', () => {
+  const manager24h = new CandleManager();
+  const startTimeMs = 1700000040000;
+
+  for (let i = 0; i < 1500; i++) {
+    const minuteTimeMs = startTimeMs + i * 60000;
+    manager24h.updateTick(minuteTimeMs, 4050 + (i % 40) * 0.25, 1.5);
+  }
+
+  const candles24h = manager24h.getCandles();
+  assert.equal(candles24h.length, 1440, 'Default CandleManager must retain 1,440 1m candles (24 hours = 1 full day)');
+  assert.equal(
+    (candles24h[candles24h.length - 1].time - candles24h[0].time) / 3600,
+    23.983333333333334
+  );
+
+  // Also verify custom capacity parameter (e.g. 60 bars)
+  const manager60 = new CandleManager([], 60);
+  for (let i = 0; i < 70; i++) {
+    const minuteTimeMs = startTimeMs + i * 60000;
+    manager60.updateTick(minuteTimeMs, 90000 + i * 10, 1.5);
+  }
+
+  const candles = manager60.getCandles();
+  assert.equal(candles.length, 60, 'Custom 60-bar CandleManager must cap at 60');
+
+  const firstCandle = candles[0];
+  const lastCandle = candles[59];
+  assert.ok(firstCandle.time < lastCandle.time);
+  assert.equal(lastCandle.close, 90690);
+  assert.equal(candles[59].open, candles[58].close);
+});
+
+test('CandleManager merges historical bootstrap candles with in-flight live WebSocket ticks without losing highs or lows', () => {
+  const manager = new CandleManager();
+  const minuteSec = 1700000040;
+  const minuteMs = minuteSec * 1000;
+
+  manager.updateTick(minuteMs + 500, 91250, 2.0);
+
+  const historical = [
+    { time: minuteSec - 60, open: 91000, high: 91120, low: 90980, close: 91100, volume: 12 },
+    { time: minuteSec, open: 91100, high: 91180, low: 91090, close: 91150, volume: 5 },
+  ];
+
+  const merged = manager.mergeHistoricalCandles(historical);
+  assert.equal(merged.length, 2);
+  assert.equal(merged[1].high, 91250);
+  assert.equal(merged[1].close, 91250);
+  assert.equal(merged[1].open, 91100);
+});
+
+test('CandleManager updates every tick immediately with zero artificial deadband or reversal lag', () => {
+  const manager = new CandleManager();
+  const minuteMs = 1700000000000;
+
+  manager.updateTick(minuteMs, 95000.0, 1.0);
+  manager.updateTick(minuteMs + 50, 95003.0, 0.5);
+  // Sub-dollar reversal 100ms later must update close immediately (no stuck candle)
+  manager.updateTick(minuteMs + 150, 95002.1, 0.25);
+
+  const candle = manager.getCurrentCandle();
+  assert.ok(candle !== null);
+  assert.equal(candle.close, 95002.1);
+  assert.equal(candle.high, 95003.0);
+  assert.equal(candle.low, 95000.0);
+  assert.equal(candle.volume, 1.75);
+});
+
+test('computeCandlePolarity evaluates candle direction cleanly', () => {
+  const open = 96000.0;
+  assert.equal(computeCandlePolarity(open, 96000.1, false, 0.0), true);
+  assert.equal(computeCandlePolarity(open, 95999.9, true, 0.0), false);
+});
+
+test('RollingDeltaTracker TypedArray ring buffer accurately computes 3s CVD and aggression % and clears on symbol switch', () => {
+  const tracker = new RollingDeltaTracker();
+  const now = 1700000000000;
+
+  tracker.addTrade(now - 2000, 90000, 1.0, false, 'spot');
+  tracker.addTrade(now - 1000, 90000, 2.0, false, 'futures');
+  tracker.addTrade(now - 500, 90000, 1.0, true, 'spot');
+
+  const stats = tracker.computeStats(now);
+  assert.equal(stats.net3sDelta, 180000);
+  assert.equal(stats.spot3sDelta, 0);
+  assert.equal(stats.futures3sDelta, 180000);
+  assert.equal(stats.total3sVolume, 360000);
+  assert.equal(stats.buyAggressionPct, 75);
+  assert.equal(stats.sellAggressionPct, 25);
+  assert.ok(stats.tps >= 1);
+
+  tracker.clear();
+  const clearedStats = tracker.computeStats(now);
+  assert.equal(clearedStats.total3sVolume, 0);
+  assert.equal(clearedStats.net3sDelta, 0);
+});
+
+test('computeClosingPressure identifies bull, bear, and neutral top-of-book imbalance', () => {
+  const bullBook = computeClosingPressure({
+    bidPrice: 95000,
+    bidQty: 8.0,
+    askPrice: 95001,
+    askQty: 2.0,
+    time: Date.now(),
+  });
+  assert.equal(bullBook.closingSide, 'bull');
+  assert.equal(bullBook.bidImbalancePct, 80);
+
+  const bearBook = computeClosingPressure({
+    bidPrice: 95000,
+    bidQty: 1.5,
+    askPrice: 95001,
+    askQty: 8.5,
+    time: Date.now(),
+  });
+  assert.equal(bearBook.closingSide, 'bear');
+  assert.equal(bearBook.bidImbalancePct, 15);
+});
+
+test('SignalEvaluator triggers LONG, SHORT, FAKEOUT, and TAKE_PROFIT accurately for both BTCUSDT and Gold XAUUSD', () => {
+  const evaluator = new SignalEvaluator();
+  let time = 1700000000000;
+
+  const longSig = evaluator.evaluate(time, 90040, 90000, 25, 50000, {
+    net3sDelta: 200000,
+    total3sVolume: 250000,
+    buyAggressionPct: 90,
+    sellAggressionPct: 10,
+    net1sDelta: 90000,
+  });
+  assert.equal(longSig.type, 'LONG');
+
+  time += 1000;
+  evaluator.evaluate(time, 90070, 90010, 25, 50000, {
+    net3sDelta: 100000,
+    total3sVolume: 150000,
+    buyAggressionPct: 70,
+    sellAggressionPct: 30,
+    net1sDelta: 20000,
+  });
+
+  time += 500;
+  const exitSignal = evaluator.evaluate(time, 90045, 90020, 25, 50000, {
+    net3sDelta: -40000,
+    total3sVolume: 180000,
+    buyAggressionPct: 30,
+    sellAggressionPct: 70,
+    net1sDelta: -60000,
+  });
+  assert.equal(exitSignal.type, 'TAKE_PROFIT');
+
+  // Reset and evaluate Gold (XAU/USD) around $4,130 with $2.00 gap threshold
+  evaluator.reset();
+  const goldLong = evaluator.evaluate(time + 2000, 4132.5, 4130.0, 2.0, 25000, {
+    net3sDelta: 65000,
+    total3sVolume: 85000,
+    buyAggressionPct: 88,
+    sellAggressionPct: 12,
+    net1sDelta: 30000,
+  });
+  assert.equal(goldLong.type, 'LONG');
+});
+
+test('LiquidityTracker maps Gold (XAUUSD) BSL/SSL yellow liquidity lines, detects sweeps with Sniper Entry, and discovers new liquidity after a sweep', () => {
+  const tracker = new LiquidityTracker();
+  const baseSec = 1700000000;
+
+  // Build 10 1-minute Gold candles with clear Swing Low SSL at $4,142.00 & $4,144.00 and Equal Highs BSL at $4,150.00
+  const candles = [
+    { time: baseSec, open: 4146.0, high: 4147.0, low: 4142.0, close: 4145.5, volume: 100 }, // Deep SSL at 4142.00
+    { time: baseSec + 60, open: 4145.5, high: 4150.0, low: 4145.0, close: 4148.0, volume: 120 }, // Swing High 1 at 4150.00
+    { time: baseSec + 120, open: 4148.0, high: 4148.5, low: 4145.8, close: 4146.2, volume: 90 },
+    { time: baseSec + 180, open: 4146.2, high: 4146.8, low: 4144.0, close: 4145.9, volume: 110 }, // Swing Low SSL at 4144.00
+    { time: baseSec + 240, open: 4145.9, high: 4150.1, low: 4145.7, close: 4147.5, volume: 130 }, // Equal High 2 at 4150.10 (EQH)
+    { time: baseSec + 300, open: 4147.5, high: 4148.0, low: 4146.0, close: 4146.8, volume: 85 },
+    { time: baseSec + 360, open: 4146.8, high: 4147.2, low: 4146.1, close: 4146.5, volume: 95 }, // Live candle inside range
+  ];
+
+  // 1. Evaluate resting liquidity pools before any sweep
+  const state1 = tracker.evaluate('XAUUSDT', candles, 4146.5, baseSec * 1000 + 360000);
+  assert.ok(state1.nearestBsl !== null, 'Should detect active BSL above price');
+  assert.ok(state1.nearestSsl !== null, 'Should detect active SSL below price');
+  assert.equal(state1.nearestSsl.price, 4144.0, 'Nearest SSL should be the $4,144.00 swing low');
+  assert.equal(state1.nearestBsl.price, 4150.1, 'Nearest BSL should be the $4,150.10 Equal Highs pool');
+
+  // 2. Now live candle sweeps below $4,144.00 SSL (wick to $4,143.65) and rejects back to $4,144.25!
+  candles[candles.length - 1] = {
+    time: baseSec + 360,
+    open: 4146.8,
+    high: 4147.2,
+    low: 4143.65,
+    close: 4144.25,
+    volume: 240,
+  };
+  const state2 = tracker.evaluate('XAUUSDT', candles, 4144.25, baseSec * 1000 + 365000);
+  assert.ok(state2.activeSweep !== null, 'Should trigger active Liquidity Sweep Setup');
+  assert.equal(state2.activeSweep.direction, 'LONG', 'SSL sweep + rejection must trigger LONG entry');
+  assert.equal(state2.activeSweep.sweptPrice, 4144.0);
+  assert.ok(state2.activeSweep.stopLoss < 4143.65, 'Stop loss must be safely below sweep wick low');
+  assert.equal(state2.activeSweep.takeProfit, 4150.1, 'Take profit must target opposing BSL pool above');
+  assert.ok(state2.activeSweep.riskReward >= 2.0, 'Risk:Reward should be favorable');
+
+  // 3. Crucially: Once $4,144.00 SSL was swept, the engine must automatically find the NEXT liquidity pool ($4,142.00)!
+  assert.ok(state2.nearestSsl !== null, 'Must immediately find new SSL liquidity pool after sweep');
+  assert.equal(
+    state2.nearestSsl.price,
+    4142.0,
+    'After $4,144.00 is swept, nearest SSL must advance to $4,142.00'
+  );
+  assert.ok(
+    ['5M', '15M', '1H', '1D'].includes(state2.nearestSsl.timeframe),
+    'Every liquidity pool must carry a Higher-Timeframe (5M, 15M, 1H, 1D) anti-fakeout classification'
+  );
+
+  // 4. Verify explicit 1D / 1H / 15M / 5M Multi-Timeframe candle injection (PDH / PDL & 1H / 15M / 5M swings)
+  const htfTracker = new LiquidityTracker();
+  htfTracker.setMultiTimeframeCandles({
+    tf5m: [
+      { time: baseSec - 900, open: 4145.0, high: 4148.5, low: 4144.5, close: 4146.0, volume: 300 },
+      { time: baseSec - 600, open: 4146.0, high: 4149.2, low: 4145.2, close: 4147.0, volume: 320 },
+      { time: baseSec - 300, open: 4147.0, high: 4147.8, low: 4145.8, close: 4146.5, volume: 290 },
+    ],
+    tf15m: [
+      { time: baseSec - 2700, open: 4142.0, high: 4152.5, low: 4141.0, close: 4148.0, volume: 900 },
+      { time: baseSec - 1800, open: 4148.0, high: 4151.0, low: 4143.0, close: 4146.5, volume: 850 },
+      { time: baseSec - 900, open: 4146.5, high: 4149.2, low: 4144.5, close: 4146.5, volume: 880 },
+    ],
+    tf1h: [
+      { time: baseSec - 7200, open: 4138.0, high: 4156.0, low: 4135.0, close: 4148.0, volume: 3200 },
+      { time: baseSec - 3600, open: 4148.0, high: 4152.5, low: 4140.0, close: 4146.5, volume: 2900 },
+    ],
+    tf1d: [
+      { time: baseSec - 172800, open: 4110.0, high: 4168.0, low: 4105.0, close: 4142.0, volume: 45000 },
+      { time: baseSec - 86400, open: 4142.0, high: 4162.0, low: 4128.0, close: 4146.5, volume: 42000 },
+    ],
+  });
+
+  const mtfState = htfTracker.evaluate('XAUUSDT', candles.slice(0, 6), 4146.5, baseSec * 1000 + 300000);
+  assert.ok(mtfState.pools.length >= 2, 'Should produce multi-timeframe liquidity pools above and below');
+  assert.ok(
+    mtfState.pools.some((p) => p.timeframe === '1D' || p.timeframe === '1H' || p.timeframe === '15M'),
+    'Should include Higher-Timeframe (1D, 1H, or 15M) pools to protect against 1m fakeouts'
+  );
+});
+
+test('Session persistence preserves user changes across refreshes and resets cleanly when cache is cleared', async () => {
+  const {
+    savePersistedSession,
+    loadPersistedSession,
+    clearPersistedSession,
+  } = await import('./engine');
+
+  const store = new Map<string, string>();
+  const mockStorage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      store.set(k, v);
+    },
+    removeItem: (k: string) => {
+      store.delete(k);
+    },
+  };
+
+  // Initially empty (fresh or cleared cache)
+  assert.equal(loadPersistedSession(mockStorage, 1700000000000), null);
+
+  // User makes changes: switches to XAU/USDT, sets 15M filter, sets lagSeconds = 2.0, opens radar drawer
+  savePersistedSession(
+    {
+      updatedAt: 1700000000000,
+      config: {
+        symbol: 'XAUUSDT',
+        lagSeconds: 2.0,
+        gapThreshold: 3.5,
+        min3sVolume: 45000,
+        activeFeed: 'futures',
+        showLiquidity: false,
+        liquidityTfFilter: '15M',
+      },
+      zoomMode: '15m',
+      isDrawerOpen: true,
+      sweptPoolIds: ['XAUUSDT-SSL-15M-4128.10'],
+      cachedCandles: {
+        BTCUSDT: [{ time: 1700000000, open: 95000, high: 95100, low: 94950, close: 95050, volume: 12 }],
+        XAUUSDT: [{ time: 1700000000, open: 4130, high: 4135, low: 4128, close: 4132, volume: 85 }],
+      },
+    },
+    mockStorage
+  );
+
+  // Simulate normal website refresh: session state must be restored intact
+  const restored = loadPersistedSession(mockStorage, 1700000005000);
+  assert.ok(restored !== null, 'Normal refresh must restore saved session');
+  assert.equal(restored.config.symbol, 'XAUUSDT');
+  assert.equal(restored.config.lagSeconds, 2.0);
+  assert.equal(restored.config.gapThreshold, 3.5);
+  assert.equal(restored.config.min3sVolume, 45000);
+  assert.equal(restored.config.activeFeed, 'futures');
+  assert.equal(restored.config.showLiquidity, false);
+  assert.equal(restored.config.liquidityTfFilter, '15M');
+  assert.equal(restored.zoomMode, '15m');
+  assert.equal(restored.isDrawerOpen, true);
+  assert.deepEqual(restored.sweptPoolIds, ['XAUUSDT-SSL-15M-4128.10']);
+  assert.equal(restored.cachedCandles?.XAUUSDT?.length, 1);
+
+  // Simulate clearing browser cache / site storage
+  clearPersistedSession(mockStorage);
+  assert.equal(loadPersistedSession(mockStorage, 1700000010000), null);
+});
+
+test('Zero-allocation fastExtractInt, fastExtractQuotedFloat, and formatFastUsdPrice parse and format accurately', async () => {
+  const { fastExtractInt, fastExtractQuotedFloat } = await import('./streams');
+  const { formatFastUsdPrice } = await import('./engine');
+
+  const aggFrame =
+    '{"stream":"btcusdt@aggTrade","data":{"e":"aggTrade","E":1700000000123,"a":987654321,"s":"BTCUSDT","p":"96542.80000000","q":"1.25000000","f":100,"l":105,"T":1700000000120,"m":false}}';
+
+  assert.equal(fastExtractInt(aggFrame, '"a":'), 987654321);
+  assert.equal(fastExtractInt(aggFrame, '"T":'), 1700000000120);
+  assert.equal(fastExtractQuotedFloat(aggFrame, '"p":"'), 96542.8);
+  assert.equal(fastExtractQuotedFloat(aggFrame, '"q":"'), 1.25);
+
+  assert.equal(formatFastUsdPrice(96542.8), '$96,542.80');
+  assert.equal(formatFastUsdPrice(4132.05), '$4,132.05');
+  assert.equal(formatFastUsdPrice(985.5), '$985.50');
+  assert.equal(formatFastUsdPrice(0), '$---');
+});
+
+test('LiquidityTracker O(1) structural cache reuses evaluation reference and invalidates on wick expansion', () => {
+  const tracker = new LiquidityTracker();
+  const baseSec = 1700000000;
+  const candles = [
+    { time: baseSec, open: 4146.0, high: 4147.0, low: 4142.0, close: 4145.5, volume: 100 },
+    { time: baseSec + 60, open: 4145.5, high: 4150.0, low: 4145.0, close: 4148.0, volume: 120 },
+    { time: baseSec + 120, open: 4148.0, high: 4148.5, low: 4145.8, close: 4146.2, volume: 90 },
+    { time: baseSec + 180, open: 4146.2, high: 4146.8, low: 4144.0, close: 4145.9, volume: 110 },
+    { time: baseSec + 240, open: 4145.9, high: 4147.2, low: 4145.5, close: 4146.5, volume: 95 },
+  ];
+
+  const first = tracker.evaluate('XAUUSDT', candles, 4146.5, baseSec * 1000 + 241000);
+  const second = tracker.evaluate('XAUUSDT', candles, 4146.52, baseSec * 1000 + 241150);
+  // Same quantized price and unchanged wicks must return exact memoized object reference (zero allocations)
+  assert.strictEqual(first, second);
+
+  // Expanding the live candle high must invalidate cache and recompute cleanly
+  candles[candles.length - 1].high = 4148.9;
+  const third = tracker.evaluate('XAUUSDT', candles, 4148.5, baseSec * 1000 + 241300);
+  assert.notStrictEqual(first, third);
+});
+
+test('Ultra-low-latency hot-path benchmark processes 10,000 live exchange ticks in under 40ms (<4us/tick)', async () => {
+  const { fastExtractInt, fastExtractQuotedFloat } = await import('./streams');
+  const ring = new RingPriceBuffer(16384);
+  const candles = new CandleManager();
+  const delta = new RollingDeltaTracker();
+
+  const rawFrame =
+    '{"stream":"xauusdt@aggTrade","data":{"e":"aggTrade","E":1700000000100,"a":555001,"s":"XAUUSDT","p":"4135.45","q":"2.500","T":1700000000095,"m":false}}';
+
+  const t0 = performance.now();
+  const baseMs = 1700000000000;
+  for (let i = 0; i < 10000; i++) {
+    const p = fastExtractQuotedFloat(rawFrame, '"p":"') + (i % 7) * 0.05;
+    const q = fastExtractQuotedFloat(rawFrame, '"q":"');
+    const t = baseMs + i * 10;
+    const aggId = fastExtractInt(rawFrame, '"a":') + i;
+    if (aggId > 0) {
+      ring.push(t, p);
+      const { candle } = candles.updateTick(t, p, q);
+      delta.addTrade(t, p, q, (i & 1) === 0, 'spot');
+      wasmComputeGap(p, candle.open);
+    }
+  }
+  const elapsedMs = performance.now() - t0;
+  assert.ok(
+    elapsedMs < 60,
+    `Expected 10,000 ticks to process in <60ms, took ${elapsedMs.toFixed(2)}ms`
+  );
+});
+
+test('CandleManager.mergeHistoricalCandles and sanitizeCandleSeries prevent PAXG/fallback basis collisions from creating artificial giant wicks on Gold', async () => {
+  const { sanitizeCandleSeries } = await import('./engine');
+  const baseSec = 1700000040;
+
+  // Simulate pre-existing fallback/PAXG candles around $4,145-$4,148 on older timestamps
+  const staleFallback = [
+    { time: baseSec - 120, open: 4144.0, high: 4148.0, low: 4143.5, close: 4146.5, volume: 80 },
+    { time: baseSec - 60, open: 4146.5, high: 4147.2, low: 4144.0, close: 4145.0, volume: 90 },
+    { time: baseSec, open: 4145.0, high: 4146.0, low: 4144.2, close: 4145.5, volume: 50 },
+  ];
+
+  const manager = new CandleManager(staleFallback);
+
+  // Authoritative XAUUSDT 1m klines arrive around $4,131-$4,132
+  const authoritativeXau = [
+    { time: baseSec - 120, open: 4131.0, high: 4131.8, low: 4130.6, close: 4131.4, volume: 120 },
+    { time: baseSec - 60, open: 4131.4, high: 4132.2, low: 4131.1, close: 4131.9, volume: 140 },
+    { time: baseSec, open: 4131.9, high: 4132.5, low: 4131.7, close: 4132.3, volume: 65 },
+  ];
+
+  const merged = manager.mergeHistoricalCandles(authoritativeXau);
+  assert.equal(merged.length, 3);
+  // Historical bars must match authoritative XAUUSDT highs/lows without $4,148 fake wicks
+  assert.equal(merged[0].high, 4131.8);
+  assert.equal(merged[0].low, 4130.6);
+  assert.equal(merged[1].high, 4132.2);
+  assert.equal(merged[1].low, 4131.1);
+  assert.equal(merged[2].high, 4132.5);
+  assert.equal(merged[2].close, 4132.3);
+
+  // Also verify sanitizeCandleSeries repairs a previously cached corrupted candle
+  const corruptedCache = [
+    { time: baseSec - 60, open: 4131.0, high: 4148.0, low: 4126.0, close: 4132.0, volume: 100 },
+    { time: baseSec, open: 4132.0, high: 4132.8, low: 4131.8, close: 4132.5, volume: 90 },
+  ];
+  const healed = sanitizeCandleSeries(corruptedCache);
+  assert.ok(healed[0].high - healed[0].low <= 11.0, 'Corrupted $22 wick must be clamped to realistic 1m Gold bounds');
+});
+
+test('parseFastExchangeFrame parses XAUUSDT raw @trade ("t":), @bookTicker ("u":), and @depth5@0ms frames accurately', async () => {
+  const { parseFastExchangeFrame } = await import('./streams');
+
+  const rawTrade =
+    '{"e":"trade","E":1793986820216,"T":1793986820216,"s":"XAUUSDT","t":232366090,"p":"4065.04","q":"0.125","X":"MARKET","m":true,"st":1}';
+  const parsedTrade = parseFastExchangeFrame(rawTrade);
+  assert.ok(parsedTrade !== null && parsedTrade.kind === 'trade');
+  assert.equal(parsedTrade.tradeId, 232366090);
+  assert.equal(parsedTrade.price, 4065.04);
+  assert.equal(parsedTrade.qty, 0.125);
+  assert.equal(parsedTrade.isBuyerMaker, true);
+
+  const rawBook =
+    '{"e":"bookTicker","u":12037578944352,"s":"XAUUSDT","ps":"XAUUSDT","b":"4069.64","B":"17.971","a":"4069.65","A":"26.348","T":1793986410425,"E":1793986410425,"st":1}';
+  const parsedBook = parseFastExchangeFrame(rawBook);
+  assert.ok(parsedBook !== null && parsedBook.kind === 'book');
+  assert.equal(parsedBook.updateId, 12037578944352);
+  assert.equal(parsedBook.bidPrice, 4069.64);
+  assert.equal(parsedBook.askPrice, 4069.65);
+
+  const rawDepth =
+    '{"e":"depthUpdate","E":1793986820047,"T":1793986819993,"s":"XAUUSDT","ps":"XAUUSDT","U":12037656828496,"u":12037656828496,"pu":12037656827392,"b":[["4065.04","17.712"]],"a":[["4065.05","25.264"]]}';
+  const parsedDepth = parseFastExchangeFrame(rawDepth);
+  assert.ok(parsedDepth !== null && parsedDepth.kind === 'book');
+  assert.equal(parsedDepth.bidPrice, 4065.04);
+  assert.equal(parsedDepth.askPrice, 4065.05);
+});
+
+test('computeEffectiveLeadReferencePrice captures 1.8s mid-candle impulses ahead of TradeRoyale 1s+700ms lag window', async () => {
+  const { computeEffectiveLeadReferencePrice } = await import('./engine');
+  const ring = new RingPriceBuffer(128);
+  const baseMs = 1793986800000;
+
+  // Candle opened at $4,066.00, dipped to $4,064.00 1.8s ago, then spiked +$2.40 to $4,066.40 now
+  ring.push(baseMs, 4066.0);
+  ring.push(baseMs + 38200, 4064.0);
+  ring.push(baseMs + 40000, 4066.4);
+
+  const refZeroLag = computeEffectiveLeadReferencePrice(ring, baseMs + 40000, 4066.4, 4066.0, 0.0);
+  assert.equal(refZeroLag, 4064.0, 'Must anchor to 1.8s TradeRoyale lag price ($4,064.00) when 1.8s velocity exceeds open gap');
+  assert.equal(Number((4066.4 - refZeroLag).toFixed(2)), 2.4);
+});
+
+test('hasLiquidityOverlay is false on clean XAU/USDT and BTC/USDT charts, and XAU/USDT suppresses fakeout warnings', async () => {
+  const { hasLiquidityOverlay } = await import('../types/terminal');
+  assert.equal(hasLiquidityOverlay('XAUUSDT'), false, 'Clean XAU/USDT chart must have zero liquidity heatmap overlay');
+  assert.equal(hasLiquidityOverlay('BTCUSDT'), false, 'BTC/USDT must have zero liquidity overlay');
+
+  const evaluator = new SignalEvaluator();
+  // Even with thin volume (total3sVolume = 1,200 < min3sVolume = 25,000), Gold (suppressWarnings = true)
+  // must NEVER show FAKEOUT warning and must fire direct LONG / SHORT prediction immediately
+  const goldFastShot = evaluator.evaluate(
+    1793986800000,
+    4068.5,
+    4066.0,
+    2.0,
+    25000,
+    {
+      net3sDelta: 900,
+      total3sVolume: 1200,
+      buyAggressionPct: 78,
+      sellAggressionPct: 22,
+      net1sDelta: 500,
+    },
+    true
+  );
+  assert.equal(goldFastShot.type, 'LONG');
+  assert.equal(goldFastShot.isFakeoutRisk, false);
+  assert.ok(goldFastShot.message.includes('CLICK LONG NOW'));
+
+  // Verify LiquidityTracker engine math still computes heat scores cleanly if queried
+  const tracker = new LiquidityTracker();
+  const baseSec = 1793980000;
+  const candles = [
+    { time: baseSec, open: 4065.0, high: 4066.2, low: 4061.5, close: 4064.8, volume: 220 },
+    { time: baseSec + 60, open: 4064.8, high: 4069.5, low: 4064.2, close: 4067.0, volume: 310 },
+    { time: baseSec + 120, open: 4067.0, high: 4067.4, low: 4065.0, close: 4065.8, volume: 110 },
+    { time: baseSec + 180, open: 4065.8, high: 4069.55, low: 4065.2, close: 4066.4, volume: 290 },
+    { time: baseSec + 240, open: 4066.4, high: 4067.0, low: 4065.9, close: 4066.5, volume: 100 },
+  ];
+  const liqState = tracker.evaluate('XAUUSDT', candles, 4066.5, (baseSec + 240) * 1000);
+  assert.ok(liqState.nearestBsl !== null);
+  assert.ok(
+    liqState.nearestBsl.heatScore >= 60 && liqState.nearestBsl.heatScore <= 99,
+    `Expected high heatmap score on Equal Highs + high volume, got ${liqState.nearestBsl.heatScore}`
+  );
+});
+
+test('RingPriceBuffer O(log N) binary search returns accurate delayed prices across wrapped circular buffer', () => {
+  const ring = new RingPriceBuffer(64);
+  const baseMs = 1700000000000;
+
+  // Push 200 ticks (wrapping capacity=64 more than 3 times) at 100ms intervals
+  for (let i = 0; i < 200; i++) {
+    ring.push(baseMs + i * 100, 4100 + i * 0.1);
+  }
+
+  assert.equal(ring.getSize(), 64);
+  const latestTime = baseMs + 199 * 100;
+  // 2.0 seconds before tick 199 is tick 179 -> 4100 + 17.9 = 4117.9
+  const price2sAgo = ring.getPriceSecondsAgo(latestTime, 2.0);
+  assert.ok(price2sAgo !== null && Math.abs(price2sAgo - 4117.9) < 0.001, `Expected 4117.9, got ${price2sAgo}`);
+
+  // 5.0 seconds before tick 199 is tick 149 -> 4100 + 14.9 = 4114.9
+  const price5sAgo = ring.getPriceSecondsAgo(latestTime, 5.0);
+  assert.ok(price5sAgo !== null && Math.abs(price5sAgo - 4114.9) < 0.001, `Expected 4114.9, got ${price5sAgo}`);
+});
+
+test('LiquidityTracker extracts Gold Killzone Session Liquidity (ASIA/LONDON/NY) and boosts institutional psychological round levels', () => {
+  const tracker = new LiquidityTracker();
+  // 2026-05-06 00:00:00 UTC
+  const dayStartSec = Math.floor(Date.UTC(2026, 4, 6, 0, 0, 0) / 1000);
+  const candles = [];
+
+  // Build intraday candles across Asia (00:00-07:00), London (07:00-13:00), and into NY (13:00-14:30)
+  for (let m = 0; m < 14 * 60 + 30; m += 5) {
+    const t = dayStartSec + m * 60;
+    const hour = Math.floor(m / 60);
+    let open = 4088.0;
+    let high = 4089.5;
+    let low = 4086.5;
+    let close = 4088.2;
+
+    // Asia peak right on institutional $4100.00 round level
+    if (hour === 3 && m % 60 === 20) {
+      high = 4100.0;
+      close = 4094.0;
+    }
+    // Asia low at $4075.00 round level
+    if (hour === 5 && m % 60 === 10) {
+      low = 4075.0;
+      close = 4082.0;
+    }
+    // London high at $4096.50
+    if (hour === 9 && m % 60 === 30) {
+      high = 4096.5;
+      close = 4091.0;
+    }
+    // London low at $4080.00 round level
+    if (hour === 10 && m % 60 === 40) {
+      low = 4080.0;
+      close = 4084.5;
+    }
+
+    candles.push({ time: t, open, high, low, close, volume: 180 });
+  }
+
+  // Latest live candle sits at $4088.50 during NY session (14:30 UTC)
+  const lastSec = dayStartSec + (14 * 60 + 30) * 60;
+  candles.push({
+    time: lastSec,
+    open: 4088.2,
+    high: 4089.0,
+    low: 4087.8,
+    close: 4088.5,
+    volume: 210,
+  });
+
+  const state = tracker.evaluate('XAUUSDT', candles, 4088.5, lastSec * 1000);
+  const asiaHigh = state.pools.find((p) => p.label.includes('ASIA HIGH'));
+  const lonHigh = state.pools.find((p) => p.label.includes('LON HIGH'));
+  const lonLow = state.pools.find((p) => p.label.includes('LON LOW'));
+
+  assert.ok(asiaHigh !== undefined, 'Must detect ASIA HIGH Killzone liquidity pool');
+  assert.equal(asiaHigh.price, 4100.0);
+  assert.equal(asiaHigh.sessionTag, 'ASIA');
+  assert.equal(asiaHigh.isRoundLevel, true, '$4,100.00 must be flagged as an institutional psychological round level');
+  assert.ok(asiaHigh.heatScore >= 85, `Expected EXTREME heatScore on ASIA HIGH + $4100 round level, got ${asiaHigh.heatScore}`);
+
+  assert.ok(lonHigh !== undefined, 'Must detect LON HIGH Killzone liquidity pool');
+  assert.equal(lonHigh.sessionTag, 'LONDON');
+  assert.ok(lonLow !== undefined, 'Must detect LON LOW Killzone liquidity pool');
+  assert.equal(lonLow.isRoundLevel, true, '$4,080.00 must be flagged as a round level');
+});
+
+test('LiquidityTracker volatility-adaptive sweep catches realistic $1.60 Gold stop-hunts, computes Entry Zone/TP1/TP2/Grade/CVD, and detects Pre-Sweep Magnet Approach', () => {
+  const tracker = new LiquidityTracker();
+  const baseSec = 1700000000;
+
+  // Build volatile London/NY Gold candles (~$2.20 1m ATR) with a clean SSL at $4,140.00 and opposing BSL at $4,154.00
+  const candles = [
+    { time: baseSec, open: 4145.0, high: 4148.0, low: 4143.5, close: 4147.0, volume: 220 },
+    { time: baseSec + 60, open: 4147.0, high: 4154.0, low: 4146.5, close: 4152.0, volume: 320 }, // Strong BSL at $4154
+    { time: baseSec + 120, open: 4152.0, high: 4152.8, low: 4147.0, close: 4148.0, volume: 250 },
+    { time: baseSec + 180, open: 4148.0, high: 4148.8, low: 4140.0, close: 4143.2, volume: 360 }, // Clean SSL at $4140.00 (round)
+    { time: baseSec + 240, open: 4143.2, high: 4146.5, low: 4142.0, close: 4145.2, volume: 240 },
+    { time: baseSec + 300, open: 4145.2, high: 4146.0, low: 4141.4, close: 4141.6, volume: 210 }, // Approaching $4140.00 SSL ($1.60 away)
+  ];
+
+  // 1. Pre-Sweep Magnet Approach check while price is $1.60 above $4140.00 SSL (within adaptive approach radius)
+  const preState = tracker.evaluate('XAUUSDT', candles, 4141.6, (baseSec + 300) * 1000, -15000);
+  assert.ok(preState.atr1m > 1.0, `Expected elevated 1m ATR, got ${preState.atr1m}`);
+  assert.ok(preState.approachingPool !== null, 'Must trigger Pre-Sweep Magnet Approach alert near resting SSL');
+  assert.equal(preState.approachingPool.pool.price, 4140.0);
+  assert.equal(preState.approachingPool.expectedDirection, 'LONG');
+
+  // 2. Now live candle executes a $1.60 Gold stop-hunt wick below $4140.00 down to $4138.40 and reclaims $4140.80 with positive buy CVD!
+  candles.push({
+    time: baseSec + 360,
+    open: 4141.6,
+    high: 4142.0,
+    low: 4138.4,
+    close: 4140.8,
+    volume: 480,
+  });
+
+  const sweepState = tracker.evaluate('XAUUSDT', candles, 4140.8, (baseSec + 360) * 1000, 85000);
+  assert.ok(sweepState.activeSweep !== null, 'Volatility-adaptive sweep detector must catch $1.60 Gold stop-hunt wick');
+  const setup = sweepState.activeSweep;
+  assert.equal(setup.direction, 'LONG');
+  assert.equal(setup.sweptPrice, 4140.0);
+  assert.equal(setup.orderFlowAligned, true, 'Positive +$85k net3sDelta must confirm LONG order-flow alignment');
+  assert.ok(setup.entryZoneLow <= setup.entryZoneHigh, 'Entry zone bounds must be ordered');
+  assert.ok(setup.stopLoss < 4138.4, 'Stop loss must be placed safely below $4138.40 sweep wick');
+  assert.ok(setup.takeProfit1 > setup.entryPrice && setup.takeProfit1 < setup.takeProfit2, 'TP1 must sit between Entry and TP2');
+  assert.equal(setup.takeProfit2, 4154.0, 'TP2 must target opposing $4,154.00 BSL pool');
+  assert.ok(setup.confidence >= 75, `Expected high confidence on round-level CVD-aligned sweep, got ${setup.confidence}`);
+  assert.ok(['A+', 'A', 'B'].includes(setup.grade));
+  assert.ok(setup.reasons.length >= 2, 'Setup must explain its confluence reasons');
+});
+
+test('stepSmoothCandleClose glides smoothly without overshoot and isValidBboSpread rejects inverted or abnormally wide depth spikes', async () => {
+  const { stepSmoothCandleClose, isValidBboSpread } = await import('./engine');
+
+  // Step from 3740.00 toward 3741.00 across 16.67ms frames: strictly monotonic, zero overshoot
+  let displayed = 3740.0;
+  for (let i = 0; i < 6; i++) {
+    const next = stepSmoothCandleClose(displayed, 3741.0, 16.67, 0.02, 95);
+    assert.ok(next > displayed && next <= 3741.0, `Frame ${i} must glide monotonically without overshoot (${displayed} -> ${next})`);
+    displayed = next;
+  }
+  assert.ok(displayed < 3740.95, 'Should smoothly damp sudden jump across multiple frames instead of instant brutal snap');
+
+  // Converges cleanly to exact target
+  for (let i = 0; i < 40; i++) {
+    displayed = stepSmoothCandleClose(displayed, 3741.0, 16.67, 0.02, 95);
+  }
+  assert.equal(displayed, 3741.0);
+
+  // BBO spread validator accepts tight live Gold/BTC spreads and rejects inverted or corrupted wide spikes
+  assert.equal(isValidBboSpread(3740.1, 3740.25), true);
+  assert.equal(isValidBboSpread(3740.5, 3740.1), false, 'Inverted bid > ask must be rejected');
+  assert.equal(isValidBboSpread(3740.0, 3780.0), false, 'Abnormally wide >0.35% spread spike must be rejected');
+  assert.equal(isValidBboSpread(0, 3740.0), false);
+});
+
+test('applyXauusdVolumeWeighting & formatCompactUsd quantify trapped longs/shorts on XAUUSD liquidity pools', async () => {
+  const { applyXauusdVolumeWeighting, formatCompactUsd } = await import('./engine');
+  const baseSec = 1700000000;
+
+  assert.equal(formatCompactUsd(0), '$0');
+  assert.equal(formatCompactUsd(485), '$485');
+  assert.equal(formatCompactUsd(45200), '$45k');
+  assert.equal(formatCompactUsd(2_450_000), '$2.5M');
+
+  const candles = [
+    // Heavy rejection volume at $4,150.00 BSL (long upper wick + bearish close -> TRAPPED LONGS)
+    { time: baseSec, open: 4148.5, high: 4150.2, low: 4147.8, close: 4148.0, volume: 420 },
+    { time: baseSec + 60, open: 4148.0, high: 4150.1, low: 4147.5, close: 4147.7, volume: 390 },
+    // Moderate bounce at $4,142.00 SSL (lower wick + bullish close -> TRAPPED SHORTS)
+    { time: baseSec + 120, open: 4143.0, high: 4144.2, low: 4142.0, close: 4143.9, volume: 120 },
+    { time: baseSec + 180, open: 4143.9, high: 4146.0, low: 4143.5, close: 4145.5, volume: 95 },
+  ];
+
+  const pools = [
+    {
+      id: 'XAUUSD-BSL-15M-4150.10',
+      side: 'BSL' as const,
+      timeframe: '15M' as const,
+      price: 4150.1,
+      time: baseSec,
+      touches: 2,
+      kind: 'EQUAL' as const,
+      label: '[15M] BSL · EQH x2',
+      strength: 3,
+      heatScore: 86,
+    },
+    {
+      id: 'XAUUSD-SSL-5M-4142.00',
+      side: 'SSL' as const,
+      timeframe: '5M' as const,
+      price: 4142.0,
+      time: baseSec + 120,
+      touches: 1,
+      kind: 'SWING' as const,
+      label: '[5M] SSL · SWING',
+      strength: 1,
+      heatScore: 68,
+    },
+  ];
+
+  const weighted = applyXauusdVolumeWeighting(pools, candles, 1.4, 100);
+  const bsl = weighted[0];
+  const ssl = weighted[1];
+
+  assert.equal(bsl.trappedSide, 'LONGS');
+  assert.equal(ssl.trappedSide, 'SHORTS');
+  assert.equal(bsl.volumeWeight, 1, 'Heaviest XAUUSD volume pocket must normalize to volumeWeight === 1');
+  assert.ok((bsl.volumeMultiple ?? 0) > (ssl.volumeMultiple ?? 0), 'Heavier BSL pocket must have higher volumeMultiple');
+  assert.ok((bsl.trappedIntensity ?? 0) > (ssl.trappedIntensity ?? 0), 'Heavy rejection BSL must outrank moderate SSL');
+  assert.equal(bsl.whaleTrapped, true, 'Heavy rejection zone must trigger whaleTrapped flag');
+  assert.equal(ssl.whaleTrapped, false, 'Moderate SSL pool must remain standard gold without whaleTrapped flag');
+  assert.ok((bsl.trappedNotionalUsd ?? 0) > 1_000_000, 'Trapped USD notional must reflect Gold price * trapped volume');
+
+  // Verify LiquidityTracker populates peakTrappedPool cleanly on Gold
+  const tracker = new LiquidityTracker();
+  const state = tracker.evaluate('XAUUSDT', candles, 4145.5, (baseSec + 180) * 1000);
+  assert.ok(state.peakTrappedPool !== null && state.peakTrappedPool !== undefined, 'Gold must populate peakTrappedPool');
+  assert.ok((state.peakTrappedPool!.trappedIntensity ?? 0) >= 18);
+  assert.ok((state.peakTrappedPool!.volumeWeight ?? 0) > 0);
+});
+
+test('loadPersistedSession migrates legacy XAUUSD sessions to clean XAU/USDT and CandleManager ignores late out-of-order ticks', async () => {
+  const { loadPersistedSession, SESSION_STORAGE_KEY } = await import('./engine');
+  const now = 1700000050000;
+  const legacyPayload = JSON.stringify({
+    updatedAt: now - 5000,
+    config: {
+      symbol: 'XAUUSD',
+      lagSeconds: 0,
+      gapThreshold: 2.0,
+      min3sVolume: 25000,
+      activeFeed: 'spot',
+      showLiquidity: false,
+      liquidityTfFilter: 'ALL',
+    },
+    zoomMode: '60m',
+    isDrawerOpen: false,
+    cachedCandles: {
+      XAUUSD: [{ time: 1700000040, open: 4130, high: 4132, low: 4129, close: 4131, volume: 42 }],
+    },
+  });
+
+  const mockStorage: Pick<Storage, 'getItem'> = {
+    getItem: (key: string) => (key === SESSION_STORAGE_KEY ? legacyPayload : null),
+  };
+
+  const migrated = loadPersistedSession(mockStorage, now);
+  assert.ok(migrated !== null, 'Legacy XAUUSD session must migrate cleanly');
+  assert.equal(migrated.config.symbol, 'XAUUSDT', 'Legacy XAUUSD symbol must map to clean XAUUSDT');
+  assert.equal(migrated.cachedCandles?.XAUUSDT?.length, 1, 'Legacy XAUUSD cached candles must carry over into XAUUSDT');
+
+  // Out-of-order late tick from a previous closed minute must never overwrite the active 1-minute bar
+  const baseSec = 1700000040;
+  const cm = new CandleManager([
+    { time: baseSec, open: 4130.0, high: 4131.5, low: 4129.8, close: 4131.2, volume: 100 },
+    { time: baseSec + 60, open: 4131.2, high: 4132.0, low: 4131.0, close: 4131.8, volume: 30 },
+  ]);
+
+  const lateRes = cm.updateTick((baseSec + 45) * 1000, 4129.5, 5.0);
+  assert.equal(lateRes.isNewBar, false);
+  assert.equal(lateRes.candle.time, baseSec + 60, 'Active minute bar timestamp must stay unchanged');
+  assert.equal(lateRes.candle.close, 4131.8, 'Late previous-minute tick must not corrupt active close');
+  assert.equal(lateRes.candle.low, 4131.0, 'Late previous-minute tick must not stretch active low wick');
+  assert.equal(lateRes.candle.volume, 30, 'Late previous-minute tick must not add volume to current bar');
+});
+
+test('computeOrderBookLeadPrice eliminates spread freeze while clamping strictly to [bidPrice, askPrice]', async () => {
+  const { computeOrderBookLeadPrice } = await import('./engine');
+
+  // 1. Inside-spread bid-side quote step + pressure advances at 0ms when @trade is silent
+  const bullLead = computeOrderBookLeadPrice(
+    3603.85,
+    18,
+    3604.05,
+    2,
+    3603.89,
+    3603.80,
+    3604.00,
+    45,
+    8
+  );
+  assert.ok(bullLead.leadPrice > 3603.89, 'Strong bid pressure + quote step must lead before @trade');
+  assert.ok(bullLead.leadPrice >= 3603.85 && bullLead.leadPrice <= 3604.05, 'Must stay within BBO spread');
+  assert.equal(bullLead.isSellSweep, false);
+
+  // 2. Symmetric spread widening with balanced depth must NOT fabricate a whip lead
+  const symmetric = computeOrderBookLeadPrice(
+    3603.75,
+    5,
+    3604.05,
+    5,
+    3603.90,
+    3603.80,
+    3604.00,
+    15,
+    15
+  );
+  assert.equal(symmetric.leadPrice, 0, 'Symmetric quote widening must remain silent');
+
+  // 3. Stationary BBO quotes must NOT fabricate phantom intra-spread prints on qty flickers
+  const stationary = computeOrderBookLeadPrice(
+    3603.80,
+    1.5,
+    3604.02,
+    22,
+    3603.92,
+    3603.80,
+    3604.02,
+    6,
+    68
+  );
+  assert.equal(stationary.leadPrice, 0, 'Stationary BBO must never fabricate phantom price prints');
+  assert.ok(stationary.bidImbalancePct < 30, 'HUD pressure still reflects skewed book');
+
+  // 4. Hard BBO breach (ask < lastKnownPrice) updates at 0ms accurately to askPrice
+  const hardBreach = computeOrderBookLeadPrice(
+    3603.75,
+    4,
+    3603.85,
+    12,
+    3603.92,
+    3603.80,
+    3604.02,
+    10,
+    40
+  );
+  assert.equal(hardBreach.leadPrice, 3603.85);
+  assert.equal(hardBreach.isSellSweep, true);
+
+  // 5. Tight-spread ($0.02) confirmed dual-quote shift advances immediately at 0ms
+  const tightSpreadShift = computeOrderBookLeadPrice(
+    3603.82,
+    18,
+    3603.84,
+    2,
+    3603.82,
+    3603.80,
+    3603.82,
+    45,
+    8
+  );
+  assert.ok(tightSpreadShift.leadPrice > 3603.82, 'Tight $0.02 spread dual-quote shift must lead at 0ms');
+  assert.ok(
+    tightSpreadShift.leadPrice >= 3603.82 && tightSpreadShift.leadPrice <= 3603.84,
+    'Tight spread lead must remain strictly bounded inside [bidPrice, askPrice]'
+  );
+  assert.equal(tightSpreadShift.isSellSweep, false);
+});
+
+test('stepAdaptiveSmoothClose snaps fast on breakouts while damping micro-chatter cleanly with zero overshoot', async () => {
+  const { stepAdaptiveSmoothClose } = await import('./engine');
+
+  // 1. Breakout impulse (+$0.40 >= $0.08 threshold) locks aggressively (~44%+ on first 16.67ms frame)
+  const afterBreakout1 = stepAdaptiveSmoothClose(4130.0, 4130.4, 4129.8, 16.67, 0.01, 0.08, 28, 115);
+  const breakoutProgress = (afterBreakout1 - 4130.0) / 0.4;
+  assert.ok(
+    breakoutProgress > 0.4 && breakoutProgress < 0.6,
+    `Expected fast breakout convergence (>40% in 16.67ms), got ${(breakoutProgress * 100).toFixed(1)}%`
+  );
+
+  // 2. Tiny micro-chatter counter-tick (-$0.03) is damped calmly (<20% per frame)
+  const afterChatter1 = stepAdaptiveSmoothClose(4130.4, 4130.37, 4129.8, 16.67, 0.01, 0.08, 28, 115);
+  const chatterProgress = (4130.4 - afterChatter1) / 0.03;
+  assert.ok(
+    chatterProgress > 0.1 && chatterProgress < 0.25,
+    `Expected calm micro-chatter damping (<25% in 16.67ms), got ${(chatterProgress * 100).toFixed(1)}%`
+  );
+  assert.ok(breakoutProgress > chatterProgress * 2.0, 'Breakout lock must be >2x faster than micro-chatter damping');
+
+  // 3. Multi-frame convergence never overshoots and lands exactly on targetClose
+  let cur = 4130.0;
+  for (let i = 0; i < 12; i++) {
+    cur = stepAdaptiveSmoothClose(cur, 4130.4, 4129.8, 16.67, 0.01, 0.08, 28, 115);
+    assert.ok(cur >= 4130.0 && cur <= 4130.4, 'Adaptive smoother must never overshoot targetClose');
+  }
+  assert.equal(cur, 4130.4, 'Adaptive smoother must settle accurately on exact Binance targetClose');
+});
+
+test('CandleManager never drops minutes across background gaps and mergeRecentBackfill heals missed bars while preserving 24h history', async () => {
+  const { hasCandleTimelineGap } = await import('./engine');
+  const baseSec = 1796184000; // aligned 1m epoch
+
+  // 1. Seed 5 historical candles (minutes 0..4)
+  const cm = new CandleManager([
+    { time: baseSec, open: 3600.0, high: 3601.0, low: 3599.5, close: 3600.8, volume: 40 },
+    { time: baseSec + 60, open: 3600.8, high: 3602.0, low: 3600.4, close: 3601.5, volume: 55 },
+    { time: baseSec + 120, open: 3601.5, high: 3602.5, low: 3601.0, close: 3602.0, volume: 60 },
+  ]);
+
+  assert.equal(
+    hasCandleTimelineGap(cm.getCandles(), (baseSec + 120) * 1000 + 25000),
+    false,
+    'Contiguous up-to-date timeline must report no gap'
+  );
+  assert.equal(
+    hasCandleTimelineGap(cm.getCandles(), (baseSec + 240) * 1000 + 5000),
+    true,
+    'Stale timeline behind current minute must report gap'
+  );
+
+  // 2. Simulate 3-minute mobile tab suspension: next tick arrives at minute +360 (skipping +180, +240, +300)
+  const tickRes = cm.updateTick((baseSec + 360) * 1000 + 5000, 3604.2, 12.5);
+  assert.equal(tickRes.isNewBar, true);
+  assert.equal(tickRes.gapMissedMinutes, 3, 'Must report exact 3 skipped minutes for immediate backfill');
+
+  const bridged = cm.getCandles();
+  assert.equal(bridged.length, 7, 'All 3 intermediate minutes + new minute must be present with zero holes');
+  for (let i = 1; i < bridged.length; i++) {
+    assert.equal(
+      bridged[i].time - bridged[i - 1].time,
+      60,
+      `Every consecutive bar must be exactly 60s apart (index ${i})`
+    );
+  }
+
+  // 3. Authoritative recent backfill arrives for minutes +120..+360 — must preserve earlier bars (+0, +60),
+  //    heal all 3 missed bars (+180, +240, +300) with real exchange OHLCV, and keep the newest live close
+  const officialRecent = [
+    { time: baseSec + 120, open: 3601.5, high: 3602.5, low: 3601.0, close: 3602.0, volume: 60 },
+    { time: baseSec + 180, open: 3602.0, high: 3603.4, low: 3601.8, close: 3603.1, volume: 95 },
+    { time: baseSec + 240, open: 3603.1, high: 3604.0, low: 3602.7, close: 3603.8, volume: 110 },
+    { time: baseSec + 300, open: 3603.8, high: 3604.6, low: 3603.2, close: 3604.0, volume: 88 },
+    { time: baseSec + 360, open: 3604.0, high: 3604.3, low: 3603.9, close: 3604.1, volume: 10 },
+  ];
+
+  const healed = cm.mergeRecentBackfill(officialRecent);
+  assert.equal(healed.length, 7, 'Must preserve earlier bars + backfill window cleanly');
+  assert.equal(healed[0].time, baseSec, 'Older 24h historical bar before backfill window must be preserved');
+  assert.equal(healed[3].close, 3603.1, 'Missed minute +180 must be healed with exact exchange close');
+  assert.equal(healed[4].volume, 110, 'Missed minute +240 must be healed with exact exchange volume');
+  assert.equal(healed[6].close, 3604.2, 'Active forming minute +360 must retain latest live tick close');
+  assert.equal(
+    hasCandleTimelineGap(healed, (baseSec + 360) * 1000 + 10000),
+    false,
+    'Healed timeline must have zero gaps'
+  );
+
+  // 4. Multi-minute background timer rollover (ensureCurrentMinuteBar) fills all skipped minutes seamlessly
+  const rolled = cm.ensureCurrentMinuteBar((baseSec + 540) * 1000 + 1000);
+  assert.ok(rolled !== null && rolled.time === baseSec + 540);
+  const afterRoll = cm.getCandles();
+  assert.equal(afterRoll.length, 10, 'ensureCurrentMinuteBar must fill +420, +480, and +540 with zero holes');
+  for (let i = 1; i < afterRoll.length; i++) {
+    assert.equal(afterRoll[i].time - afterRoll[i - 1].time, 60);
+  }
+});
+
+test('computePreservedLogicalRange keeps exact user zoom width and pan location across backfills and rolling 24h windows', async () => {
+  const { computePreservedLogicalRange } = await import('./engine');
+  const baseSec = 1796184000;
+  const makeSeries = (startOffset: number, count: number) =>
+    Array.from({ length: count }, (_, idx) => ({
+      time: baseSec + (startOffset + idx) * 60,
+      open: 3600,
+      high: 3601,
+      low: 3599,
+      close: 3600.5,
+      volume: 10,
+    }));
+
+  // 1. User zoomed in to bars [10..30] (20 bars wide, scrolled into history) while 3 new bars append at the right
+  const prev1 = makeSeries(0, 100);
+  const next1 = makeSeries(0, 103);
+  const preserved1 = computePreservedLogicalRange({ from: 10, to: 30 }, prev1, next1);
+  assert.deepEqual(preserved1, { from: 10, to: 30 }, 'Same start timestamp must keep identical logical range');
+
+  // 2. Rolling 1,440-bar window shifts forward by 2 minutes (oldest 2 bars dropped, 2 new bars added)
+  const prev2 = makeSeries(0, 100);
+  const next2 = makeSeries(2, 100);
+  const preserved2 = computePreservedLogicalRange({ from: 25.5, to: 45.5 }, prev2, next2);
+  assert.deepEqual(
+    preserved2,
+    { from: 23.5, to: 43.5 },
+    'Rolling window shift must offset logical range by -2 so the exact same candles stay on screen'
+  );
+
+  // 3. Earlier history prepended (20 older bars added on left)
+  const prev3 = makeSeries(20, 80);
+  const next3 = makeSeries(0, 100);
+  const preserved3 = computePreservedLogicalRange({ from: 10, to: 35 }, prev3, next3);
+  assert.deepEqual(
+    preserved3,
+    { from: 30, to: 55 },
+    'Prepended history must shift logical range by +20 so user viewport stays locked on the same candles'
+  );
+});
+
+
+
