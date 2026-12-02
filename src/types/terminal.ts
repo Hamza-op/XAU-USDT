@@ -36,6 +36,64 @@ export function hasLiquidityOverlay(_symbol: MarketSymbol): boolean {
 
 export type SignalType = 'NEUTRAL' | 'LONG' | 'SHORT' | 'TAKE_PROFIT' | 'FAKEOUT';
 
+export type RenderMode = 'turbo' | 'smooth';
+
+export type FakeoutReason =
+  | 'SINGLE_VENUE'
+  | 'WHIPSAW_CHOP'
+  | 'ABSORPTION_TRAP'
+  | 'LOW_VOLUME'
+  | 'SPREAD_BLOWOUT';
+
+export type GoldVenueId = 'binance' | 'bitget' | 'gate' | 'bybit' | 'hyperliquid';
+
+export interface VenueQuote {
+  id: GoldVenueId;
+  label: string;
+  connected: boolean;
+  bid: number;
+  ask: number;
+  mid: number;
+  normalizedMid: number;
+  basisOffset: number;
+  deltaVsBinance: number;
+  hz: number;
+  lastUpdateMs: number;
+  isStale: boolean;
+}
+
+export interface CrossVenueConsensus {
+  activePeerCount: number;
+  totalPeerCount: number;
+  confirmingLongCount: number;
+  confirmingShortCount: number;
+  fairValuePrice: number;
+  leadDeltaUsd: number;
+  direction: 'LONG' | 'SHORT' | 'NEUTRAL';
+  isSingleVenueDivergence: boolean;
+  venues: VenueQuote[];
+}
+
+export interface GoldMicrostructureState {
+  efficiencyRatio: number;
+  reversals2s: number;
+  velocityUsdPerSec: number;
+  ofiScore: number;
+  spreadUsd: number;
+  spreadRatio: number;
+  atr1m: number;
+  volatilityRegime: 'CALM' | 'NORMAL' | 'HIGH' | 'EXTREME';
+  effectiveThreshold: number;
+  tradeRoyaleGhostPrice: number;
+  tradeRoyaleEdgeUsd: number;
+  consensus: CrossVenueConsensus;
+  preMoveLead?: {
+    direction: 'LONG' | 'SHORT' | 'NEUTRAL';
+    strength: number;
+    reason: string;
+  };
+}
+
 export interface SignalState {
   type: SignalType;
   unpricedGap: number; // current - delayed
@@ -49,6 +107,13 @@ export interface SignalState {
   isFakeoutRisk: boolean;
   message: string;
   timestamp: number;
+  convictionScore?: number; // 0 - 100
+  fakeoutReason?: FakeoutReason | null;
+  confirmingVenues?: number;
+  activePeerVenues?: number;
+  efficiencyRatio?: number;
+  ofiScore?: number;
+  tradeRoyaleGhostPrice?: number;
 }
 
 export type LiquidityTimeframe = '5M' | '15M' | '1H' | '1D';
@@ -139,6 +204,11 @@ export interface TerminalConfig {
   activeFeed: 'spot' | 'futures';
   showLiquidity?: boolean; // default true
   liquidityTfFilter?: 'ALL' | LiquidityTimeframe; // default 'ALL'
+  renderMode?: RenderMode; // default 'turbo'
+  antiFakeoutShield?: boolean; // default true
+  adaptiveAtrThreshold?: boolean; // default true
+  showTradeRoyaleGhost?: boolean; // default true
+  audioAlerts?: boolean; // default false (armed on user click)
 }
 
 export interface PersistedSessionState {
@@ -170,5 +240,7 @@ export interface TelemetryState {
     s5: number;
   };
   liquidity: LiquidityState;
+  microstructure?: GoldMicrostructureState;
+  workerActive?: boolean;
 }
 

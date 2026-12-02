@@ -21,18 +21,27 @@ import {
   LiquidityState,
   LiquidityTimeframe,
   MarketSymbol,
+  RenderMode,
 } from '../types/terminal';
 import {
   computeCandlePolarity,
   computePreservedLogicalRange,
   formatCompactUsd,
   stepAdaptiveSmoothClose,
+  stepTurboCandleClose,
 } from '../utils/engine';
 import { Crosshair, Flame, Layers, Target } from 'lucide-react';
 
 export interface ChartContainerRef {
   updateCurrentCandle: (candle: Candle) => void;
   updateBookPressure?: (bidImbalancePct: number, bidPrice: number, askPrice: number) => void;
+  updateMicrostructureHud?: (
+    er: number,
+    activePeers: number,
+    totalPeers: number,
+    isDivergence: boolean,
+    preMove?: { direction: 'LONG' | 'SHORT' | 'NEUTRAL'; strength: number; reason: string }
+  ) => void;
   updatePriceLines: (currentPrice: number, delayedPrice: number) => void;
   updateLiquidity: (liquidity: LiquidityState, showLiquidity?: boolean) => void;
   setAllCandles: (candles: Candle[], forceFit?: boolean) => void;
@@ -44,6 +53,10 @@ interface ChartContainerProps {
   symbol: MarketSymbol;
   candles: Candle[];
   lagSeconds: number;
+  renderMode?: RenderMode;
+  showTradeRoyaleGhost?: boolean;
+  onToggleRenderMode?: () => void;
+  onToggleGhostLine?: () => void;
   showLiquidity?: boolean;
   liquidityTfFilter?: 'ALL' | LiquidityTimeframe;
   onChangeLiquidityTfFilter?: (tf: 'ALL' | LiquidityTimeframe) => void;
@@ -76,6 +89,10 @@ export const ChartContainer = memo(
         symbol,
         candles: initialCandles,
         lagSeconds,
+        renderMode = 'turbo',
+        showTradeRoyaleGhost = true,
+        onToggleRenderMode,
+        onToggleGhostLine,
         showLiquidity = true,
         liquidityTfFilter = 'ALL',
         onChangeLiquidityTfFilter,
@@ -139,6 +156,18 @@ export const ChartContainer = memo(
       const ohlcRangeRef = useRef<HTMLSpanElement>(null);
       const ohlcVolRef = useRef<HTMLSpanElement>(null);
       const bookPressureRef = useRef<HTMLSpanElement>(null);
+      const erBadgeRef = useRef<HTMLSpanElement>(null);
+      const syncBadgeRef = useRef<HTMLSpanElement>(null);
+      const preMoveBadgeRef = useRef<HTMLSpanElement>(null);
+      const lastErTextRef = useRef<string>('');
+      const lastSyncTextRef = useRef<string>('');
+      const lastPreMoveTextRef = useRef<string>('');
+      const lastDirectTurboCommitMsRef = useRef<number>(0);
+      const lastOhlcDomUpdateMsRef = useRef<number>(0);
+      const renderModeRef = useRef<RenderMode>(renderMode);
+      renderModeRef.current = renderMode;
+      const showGhostRef = useRef<boolean>(showTradeRoyaleGhost);
+      showGhostRef.current = showTradeRoyaleGhost;
       const lastBookHudUpdateMsRef = useRef<number>(0);
       const isInspectingCrosshairRef = useRef<boolean>(false);
 
@@ -904,14 +933,14 @@ export const ChartContainer = memo(
 
       useEffect(() => {
         lagSecondsRef.current = lagSeconds;
-        const shouldShow = lagSeconds > 0;
+        const shouldShow = lagSeconds > 0 || showTradeRoyaleGhost;
         if (ghostPriceLineRef.current && lastGhostVisibleRef.current !== shouldShow) {
           lastGhostVisibleRef.current = shouldShow;
           ghostPriceLineRef.current.applyOptions({
             lineVisible: shouldShow,
           });
         }
-      }, [lagSeconds]);
+      }, [lagSeconds, showTradeRoyaleGhost]);
 
       useEffect(() => {
         if (liquidityTfFilter && liquidityTfFilter !== tfFilterRef.current) {
@@ -984,9 +1013,10 @@ export const ChartContainer = memo(
           if (now - lastPriceUpdateTimeRef.current < 80) return;
 
           const currentLag = lagSecondsRef.current;
+          const shouldShow = currentLag > 0 || showGhostRef.current;
           if (!ghostPriceLineRef.current) return;
 
-          if (currentLag <= 0) {
+          if (!shouldShow) {
             if (lastGhostVisibleRef.current !== false) {
               lastGhostVisibleRef.current = false;
               ghostPriceLineRef.current.applyOptions({ lineVisible: false });
@@ -1006,6 +1036,54 @@ export const ChartContainer = memo(
               price: delayedPrice,
               lineVisible: true,
             });
+          }
+        },
+        updateMicrostructureHud: (
+          er: number,
+          activePeers: number,
+          totalPeers: number,
+          isDivergence: boolean,
+          preMove?: { direction: 'LONG' | 'SHORT' | 'NEUTRAL'; strength: number; reason: string }
+        ) => {
+          const erPct = Math.round(er * 100);
+          const erTxt = `ER ${erPct}%`;
+          if (erBadgeRef.current && erTxt !== lastErTextRef.current) {
+            lastErTextRef.current = erTxt;
+            erBadgeRef.current.textContent = erTxt;
+            erBadgeRef.current.className =
+              erPct >= 60
+                ? 'hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/35 text-[#00E599] font-extrabold text-[10px] tabular-nums'
+                : erPct < 45
+                ? 'hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-400/40 text-amber-300 font-extrabold text-[10px] tabular-nums'
+                : 'hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-slate-300 font-bold text-[10px] tabular-nums';
+          }
+          const syncTxt = isDivergence ? `DIV ${activePeers}/${totalPeers}` : `SYNC ${activePeers}/${totalPeers}`;
+          if (syncBadgeRef.current && syncTxt !== lastSyncTextRef.current) {
+            lastSyncTextRef.current = syncTxt;
+            syncBadgeRef.current.textContent = syncTxt;
+            syncBadgeRef.current.className = isDivergence
+              ? 'hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-300 font-extrabold text-[10px] tabular-nums'
+              : activePeers >= 2
+              ? 'hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/35 text-[#00E599] font-extrabold text-[10px] tabular-nums'
+              : 'hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-slate-400 font-bold text-[10px] tabular-nums';
+          }
+          if (preMoveBadgeRef.current && preMove) {
+            const pmTxt =
+              preMove.direction === 'LONG'
+                ? `LEAD ▲ ${preMove.strength}%`
+                : preMove.direction === 'SHORT'
+                ? `LEAD ▼ ${preMove.strength}%`
+                : '';
+            if (pmTxt !== lastPreMoveTextRef.current) {
+              lastPreMoveTextRef.current = pmTxt;
+              preMoveBadgeRef.current.textContent = pmTxt;
+              preMoveBadgeRef.current.className =
+                preMove.direction === 'LONG'
+                  ? 'hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/50 text-[#00E599] font-extrabold text-[10px] tabular-nums'
+                  : preMove.direction === 'SHORT'
+                  ? 'hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/50 text-[#FF2A55] font-extrabold text-[10px] tabular-nums'
+                  : 'hidden';
+            }
           }
         },
         updateLiquidity: (liquidity: LiquidityState, visible: boolean = true) => {
@@ -1432,6 +1510,13 @@ export const ChartContainer = memo(
           const nextClose =
             isNewBar || smoothDisplayedCloseRef.current <= 0
               ? target.close
+              : renderModeRef.current === 'turbo'
+              ? stepTurboCandleClose(
+                  smoothDisplayedCloseRef.current,
+                  target.close,
+                  target.open,
+                  isGold ? 0.02 : 0.5
+                )
               : stepAdaptiveSmoothClose(
                   smoothDisplayedCloseRef.current,
                   target.close,
@@ -1631,6 +1716,73 @@ export const ChartContainer = memo(
             existing.volume = c.volume;
           }
 
+          // TURBO 0ms Single-Frame Direct Commit: bypass extra rAF wrapper so Lightweight Charts
+          // paints on the very next vsync (-16.7ms latency) with 120Hz cap (8ms).
+          const nowPerf = performance.now();
+          if (
+            renderModeRef.current === 'turbo' &&
+            c.time === lastRenderedTimeRef.current &&
+            nowPerf - lastDirectTurboCommitMsRef.current >= 8
+          ) {
+            const isGold = isGoldSymbol(symbolRef.current);
+            const bodyOnly = noWicksRef.current;
+            const snappedClose = stepTurboCandleClose(
+              lastRenderedCloseRef.current,
+              c.close,
+              c.open,
+              isGold ? 0.02 : 0.5
+            );
+            const displayHigh = bodyOnly
+              ? Math.max(c.open, snappedClose)
+              : Math.max(c.high, c.open, snappedClose);
+            const displayLow = bodyOnly
+              ? Math.min(c.open, snappedClose)
+              : Math.min(c.low, c.open, snappedClose);
+
+            if (
+              snappedClose !== lastRenderedCloseRef.current ||
+              displayHigh !== lastRenderedHighRef.current ||
+              displayLow !== lastRenderedLowRef.current
+            ) {
+              lastDirectTurboCommitMsRef.current = nowPerf;
+              lastRenderedCloseRef.current = snappedClose;
+              lastRenderedHighRef.current = displayHigh;
+              lastRenderedLowRef.current = displayLow;
+              smoothDisplayedCloseRef.current = snappedClose;
+              const isBull = computeCandlePolarity(
+                c.open,
+                snappedClose,
+                smoothLastBullRef.current,
+                isGold ? 0.06 : 1.5
+              );
+              smoothLastBullRef.current = isBull;
+              const fillColor = isBull ? '#00E599' : '#FF2A55';
+              const borderColor = isBull ? '#00FFAD' : '#FF3B65';
+
+              mutableCandleUpdate.time = c.time as Time;
+              mutableCandleUpdate.open = c.open;
+              mutableCandleUpdate.high = displayHigh;
+              mutableCandleUpdate.low = displayLow;
+              mutableCandleUpdate.close = snappedClose;
+              mutableCandleUpdate.color = fillColor;
+              mutableCandleUpdate.borderColor = borderColor;
+              mutableCandleUpdate.wickColor = bodyOnly ? 'transparent' : fillColor;
+
+              try {
+                seriesRef.current.update(mutableCandleUpdate);
+                if (!isInspectingCrosshairRef.current && nowPerf - lastOhlcDomUpdateMsRef.current >= 33) {
+                  lastOhlcDomUpdateMsRef.current = nowPerf;
+                  updateOhlcHudDom(c);
+                }
+                return;
+              } catch {
+                // Fall through to rAF path if series needs resync
+              }
+            } else {
+              return;
+            }
+          }
+
           if (smoothRafIdRef.current === null && typeof window !== 'undefined') {
             smoothRafIdRef.current = window.requestAnimationFrame(renderSmoothedCandleFrame);
           }
@@ -1755,6 +1907,57 @@ export const ChartContainer = memo(
             >
               BID 50%
             </span>
+            <span
+              ref={erBadgeRef}
+              data-testid="chart-er-badge"
+              className="hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-slate-300 font-bold text-[10px] tabular-nums"
+            >
+              ER --%
+            </span>
+            <span
+              ref={syncBadgeRef}
+              data-testid="chart-sync-badge"
+              className="hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-slate-400 font-bold text-[10px] tabular-nums"
+            >
+              SYNC 0/4
+            </span>
+            <span
+              ref={preMoveBadgeRef}
+              data-testid="chart-premove-badge"
+              className="hidden"
+            />
+            {onToggleRenderMode && (
+              <button
+                type="button"
+                data-testid="toggle-render-mode-btn"
+                onClick={onToggleRenderMode}
+                aria-pressed={renderMode === 'turbo'}
+                title="Toggle 0ms Direct-Snap Turbo Renderer vs Smooth Damping (Hotkey: T)"
+                className={`pointer-events-auto inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-extrabold tracking-wide transition-colors cursor-pointer ${
+                  renderMode === 'turbo'
+                    ? 'bg-emerald-500/20 border-emerald-400/50 text-[#00E599] hover:bg-emerald-500/30'
+                    : 'bg-white/5 border-white/15 text-slate-300 hover:text-white hover:bg-white/10'
+                }`}
+              >
+                {renderMode === 'turbo' ? 'TURBO 0ms' : 'SMOOTH'}
+              </button>
+            )}
+            {onToggleGhostLine && (
+              <button
+                type="button"
+                data-testid="toggle-ghost-line-btn"
+                onClick={onToggleGhostLine}
+                aria-pressed={showTradeRoyaleGhost}
+                title="Toggle TradeRoyale 1.8s Lag Ghost Price Line (Hotkey: L)"
+                className={`pointer-events-auto hidden md:inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-extrabold tracking-wide transition-colors cursor-pointer ${
+                  showTradeRoyaleGhost
+                    ? 'bg-amber-500/20 border-amber-400/50 text-amber-300 hover:bg-amber-500/30'
+                    : 'bg-white/5 border-white/15 text-slate-400 hover:text-white hover:bg-white/10'
+                }`}
+              >
+                GHOST
+              </button>
+            )}
             <button
               type="button"
               data-testid="toggle-no-wicks-btn"

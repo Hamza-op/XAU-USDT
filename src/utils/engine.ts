@@ -1,6 +1,10 @@
 import {
   BookTicker,
   Candle,
+  CrossVenueConsensus,
+  FakeoutReason,
+  GoldMicrostructureState,
+  GoldVenueId,
   LiquidityApproachAlert,
   LiquidityPool,
   LiquidityState,
@@ -8,8 +12,10 @@ import {
   LiquidityTimeframe,
   MarketSymbol,
   PersistedSessionState,
+  RenderMode,
   SignalState,
   TerminalConfig,
+  VenueQuote,
   isGoldSymbol,
 } from '../types/terminal';
 
@@ -23,6 +29,11 @@ export const DEFAULT_TERMINAL_CONFIG: TerminalConfig = {
   activeFeed: 'spot',
   showLiquidity: false,
   liquidityTfFilter: 'ALL',
+  renderMode: 'turbo',
+  antiFakeoutShield: true,
+  adaptiveAtrThreshold: true,
+  showTradeRoyaleGhost: true,
+  audioAlerts: false,
 };
 
 const VALID_TF_FILTERS: ReadonlyArray<'ALL' | LiquidityTimeframe> = ['ALL', '1D', '1H', '15M', '5M'];
@@ -128,6 +139,11 @@ export function loadPersistedSession(
       rawCfg.liquidityTfFilter && VALID_TF_FILTERS.includes(rawCfg.liquidityTfFilter)
         ? rawCfg.liquidityTfFilter
         : 'ALL';
+    const renderMode: RenderMode = rawCfg.renderMode === 'smooth' ? 'smooth' : 'turbo';
+    const antiFakeoutShield = rawCfg.antiFakeoutShield !== false;
+    const adaptiveAtrThreshold = rawCfg.adaptiveAtrThreshold !== false;
+    const showTradeRoyaleGhost = rawCfg.showTradeRoyaleGhost !== false;
+    const audioAlerts = rawCfg.audioAlerts === true;
 
     const zoomMode: '15m' | '60m' = parsed.zoomMode === '15m' ? '15m' : '60m';
     const isDrawerOpen = Boolean(parsed.isDrawerOpen);
@@ -159,6 +175,11 @@ export function loadPersistedSession(
         activeFeed,
         showLiquidity,
         liquidityTfFilter,
+        renderMode,
+        antiFakeoutShield,
+        adaptiveAtrThreshold,
+        showTradeRoyaleGhost,
+        audioAlerts,
       },
       zoomMode,
       isDrawerOpen,
@@ -482,6 +503,34 @@ export function stepAdaptiveSmoothClose(
   const alpha = 1 - Math.exp(-clampedDt / Math.max(12, effectiveTau));
   const next = displayedClose + diff * alpha;
   return Math.abs(targetClose - next) <= snapEpsilon ? targetClose : next;
+}
+
+/**
+ * 0ms Direct-Snap Turbo Candle Close Renderer.
+ * Snaps immediately to live exchange price on any move >= hysteresisEps (default $0.02)
+ * or when crossing candleOpen, eliminating 50-350ms of exponential smoothing lag while
+ * filtering out 1-cent bid/ask visual vibration.
+ */
+export function stepTurboCandleClose(
+  displayedClose: number,
+  targetClose: number,
+  candleOpen: number,
+  hysteresisEps: number = 0.02,
+  _snapBreakoutEps: number = 0.04
+): number {
+  if (!Number.isFinite(targetClose) || targetClose <= 0) return displayedClose;
+  if (!Number.isFinite(displayedClose) || displayedClose <= 0) return targetClose;
+  if (Math.abs(targetClose - displayedClose) >= hysteresisEps - 1e-6) {
+    return targetClose;
+  }
+  // Also snap immediately if price crossed the candle open polarity boundary
+  if (
+    (displayedClose < candleOpen && targetClose >= candleOpen + hysteresisEps * 0.5) ||
+    (displayedClose > candleOpen && targetClose <= candleOpen - hysteresisEps * 0.5)
+  ) {
+    return targetClose;
+  }
+  return displayedClose;
 }
 
 /**
@@ -1096,6 +1145,583 @@ export function computeClosingPressure(book: BookTicker | null): {
 }
 
 /**
+ * Zero-Allocation Kaufman Directional Efficiency Ratio (ER) & Whipsaw Tracker.
+ * Distinguishes clean institutional breakouts (ER >= 0.55) from chaotic Gold chop (ER < 0.42, reversals >= 3).
+ */
+export class TickEfficiencyTracker {
+  private readonly capacity: number = 2048;
+  private times: Float64Array;
+  private prices: Float64Array;
+  private head: number = 0;
+  private size: number = 0;
+
+  constructor() {
+    this.times = new Float64Array(this.capacity);
+    this.prices = new Float64Array(this.capacity);
+  }
+
+  public push(timeMs: number, price: number): void {
+    if (!Number.isFinite(price) || price <= 0) return;
+    const idx = this.head;
+    this.times[idx] = timeMs;
+    this.prices[idx] = price;
+    this.head = (idx + 1) & (this.capacity - 1);
+    if (this.size < this.capacity) this.size++;
+  }
+
+  public compute(
+    nowMs: number,
+    windowMs: number = 2000
+  ): {
+    efficiencyRatio: number;
+    netMove: number;
+    pathLength: number;
+    reversals: number;
+    velocityUsdPerSec: number;
+  } {
+    if (this.size < 2) {
+      return { efficiencyRatio: 1, netMove: 0, pathLength: 0, reversals: 0, velocityUsdPerSec: 0 };
+    }
+    const cutoff = nowMs - windowMs;
+    const mask = this.capacity - 1;
+    const hd = this.head;
+    const sz = this.size;
+
+    let firstPrice = 0;
+    let lastPrice = 0;
+    let prevPrice = 0;
+    let pathLength = 0;
+    let reversals = 0;
+    let lastDir = 0;
+    let count = 0;
+
+    // Walk backwards to find window start, then accumulate
+    let startBack = 0;
+    for (let i = 0; i < sz; i++) {
+      const idx = (hd - 1 - i) & mask;
+      if (this.times[idx] < cutoff) break;
+      startBack = i;
+      count++;
+    }
+
+    if (count < 2) {
+      return { efficiencyRatio: 1, netMove: 0, pathLength: 0, reversals: 0, velocityUsdPerSec: 0 };
+    }
+
+    for (let i = startBack; i >= 0; i--) {
+      const idx = (hd - 1 - i) & mask;
+      const p = this.prices[idx];
+      if (i === startBack) {
+        firstPrice = p;
+        prevPrice = p;
+      } else {
+        const step = p - prevPrice;
+        const absStep = Math.abs(step);
+        if (absStep >= 0.01) {
+          pathLength += absStep;
+          const dir = step > 0 ? 1 : -1;
+          if (lastDir !== 0 && dir !== lastDir && absStep >= 0.02) {
+            reversals++;
+          }
+          lastDir = dir;
+          prevPrice = p;
+        }
+      }
+      lastPrice = p;
+    }
+
+    const netMove = lastPrice - firstPrice;
+    const absNet = Math.abs(netMove);
+    const efficiencyRatio = pathLength > 0.02 ? Math.min(1, absNet / pathLength) : 1;
+    const velocityUsdPerSec = absNet / Math.max(0.25, windowMs / 1000);
+
+    return {
+      efficiencyRatio: Number(efficiencyRatio.toFixed(3)),
+      netMove: Number(netMove.toFixed(3)),
+      pathLength: Number(pathLength.toFixed(3)),
+      reversals,
+      velocityUsdPerSec: Number(velocityUsdPerSec.toFixed(2)),
+    };
+  }
+
+  public clear(): void {
+    this.head = 0;
+    this.size = 0;
+  }
+}
+
+/**
+ * Zero-Allocation Cont-Kukanov-Stoikov L1+L5 Order Flow Imbalance (OFI) & Spread Anomaly Tracker.
+ */
+export class OrderFlowImbalanceTracker {
+  private readonly capacity: number = 1024;
+  private times: Float64Array;
+  private ofiVals: Float64Array;
+  private head: number = 0;
+  private size: number = 0;
+
+  private prevBid: number = 0;
+  private prevBidQty: number = 0;
+  private prevAsk: number = 0;
+  private prevAskQty: number = 0;
+  private prevBidD5: number = 0;
+  private prevAskD5: number = 0;
+  private currentSpread: number = 0.01;
+  private emaSpread: number = 0.01;
+
+  constructor() {
+    this.times = new Float64Array(this.capacity);
+    this.ofiVals = new Float64Array(this.capacity);
+  }
+
+  public updateBook(
+    timeMs: number,
+    bidPrice: number,
+    bidQty: number,
+    askPrice: number,
+    askQty: number,
+    bidDepth5: number = bidQty,
+    askDepth5: number = askQty
+  ): void {
+    if (bidPrice <= 0 || askPrice < bidPrice) return;
+    const spread = askPrice - bidPrice;
+    this.currentSpread = spread;
+    if (this.emaSpread <= 0) this.emaSpread = Math.max(0.01, spread);
+    else this.emaSpread = this.emaSpread * 0.96 + Math.max(0.01, spread) * 0.04;
+
+    if (this.prevBid > 0 && this.prevAsk > 0) {
+      let bidContrib = 0;
+      if (bidPrice > this.prevBid) bidContrib = bidQty;
+      else if (bidPrice === this.prevBid) bidContrib = bidQty - this.prevBidQty;
+      else bidContrib = -this.prevBidQty;
+
+      let askContrib = 0;
+      if (askPrice < this.prevAsk) askContrib = askQty;
+      else if (askPrice === this.prevAsk) askContrib = askQty - this.prevAskQty;
+      else askContrib = -this.prevAskQty;
+
+      const d5Delta = (bidDepth5 - this.prevBidD5) - (askDepth5 - this.prevAskD5);
+      const e = (bidContrib - askContrib) + d5Delta * 0.35;
+
+      const idx = this.head;
+      this.times[idx] = timeMs;
+      this.ofiVals[idx] = e;
+      this.head = (idx + 1) & (this.capacity - 1);
+      if (this.size < this.capacity) this.size++;
+    }
+
+    this.prevBid = bidPrice;
+    this.prevBidQty = bidQty;
+    this.prevAsk = askPrice;
+    this.prevAskQty = askQty;
+    this.prevBidD5 = bidDepth5;
+    this.prevAskD5 = askDepth5;
+  }
+
+  public computeOfi(
+    nowMs: number,
+    windowMs: number = 1500
+  ): { ofiScore: number; spreadUsd: number; spreadRatio: number } {
+    const cutoff = nowMs - windowMs;
+    const mask = this.capacity - 1;
+    const hd = this.head;
+    let netOfi = 0;
+    let absOfi = 0;
+
+    for (let i = 0; i < this.size; i++) {
+      const idx = (hd - 1 - i) & mask;
+      if (this.times[idx] < cutoff) break;
+      const v = this.ofiVals[idx];
+      netOfi += v;
+      absOfi += Math.abs(v);
+    }
+
+    const ofiScore = absOfi > 0.01 ? Math.round((netOfi / absOfi) * 100) : 0;
+    const spreadRatio = this.emaSpread > 0 ? Number((this.currentSpread / this.emaSpread).toFixed(2)) : 1;
+    return {
+      ofiScore: Math.max(-100, Math.min(100, ofiScore)),
+      spreadUsd: Number(this.currentSpread.toFixed(2)),
+      spreadRatio,
+    };
+  }
+
+  public clear(): void {
+    this.head = 0;
+    this.size = 0;
+    this.prevBid = 0;
+    this.prevAsk = 0;
+    this.currentSpread = 0.01;
+    this.emaSpread = 0.01;
+  }
+}
+
+const PEER_LABELS: Record<GoldVenueId, string> = {
+  binance: 'Binance XAUUSDT',
+  bitget: 'Bitget XAUUSDT',
+  gate: 'Gate.io XAU_USDT',
+  bybit: 'Bybit XAUUSDT',
+  hyperliquid: 'Hyperliquid GOLD',
+};
+
+const PEER_IDS: Exclude<GoldVenueId, 'binance'>[] = ['bitget', 'gate', 'bybit', 'hyperliquid'];
+
+/**
+ * Multi-Venue Gold Fair-Value & Anti-Fakeout Consensus Tracker.
+ * Normalizes cross-venue basis (e.g. Hyperliquid USD vs USDT) via slow EMA and detects
+ * single-venue stop-runs vs genuine multi-exchange institutional moves.
+ */
+export class CrossVenueConsensusTracker {
+  private binanceMid: number = 0;
+  private binanceBid: number = 0;
+  private binanceAsk: number = 0;
+  private binanceLastMs: number = 0;
+  private binanceMsgs: number[] = [];
+
+  private peers: Record<
+    Exclude<GoldVenueId, 'binance'>,
+    {
+      connected: boolean;
+      bid: number;
+      ask: number;
+      mid: number;
+      basisOffset: number;
+      basisInit: boolean;
+      lastUpdateMs: number;
+      msgs: number[];
+      history: { t: number; normMid: number }[];
+    }
+  > = {
+    bitget: { connected: false, bid: 0, ask: 0, mid: 0, basisOffset: 0, basisInit: false, lastUpdateMs: 0, msgs: [], history: [] },
+    gate: { connected: false, bid: 0, ask: 0, mid: 0, basisOffset: 0, basisInit: false, lastUpdateMs: 0, msgs: [], history: [] },
+    bybit: { connected: false, bid: 0, ask: 0, mid: 0, basisOffset: 0, basisInit: false, lastUpdateMs: 0, msgs: [], history: [] },
+    hyperliquid: { connected: false, bid: 0, ask: 0, mid: 0, basisOffset: 0, basisInit: false, lastUpdateMs: 0, msgs: [], history: [] },
+  };
+
+  public setPeerConnected(id: Exclude<GoldVenueId, 'binance'>, connected: boolean): void {
+    if (this.peers[id]) {
+      this.peers[id].connected = connected;
+    }
+  }
+
+  public updateBinance(mid: number, bid: number, ask: number, nowMs: number): void {
+    if (mid <= 0) return;
+    this.binanceMid = mid;
+    this.binanceBid = bid > 0 ? bid : mid;
+    this.binanceAsk = ask > 0 ? ask : mid;
+    this.binanceLastMs = nowMs;
+    this.binanceMsgs.push(nowMs);
+    const cutoff = nowMs - 1000;
+    while (this.binanceMsgs.length > 0 && this.binanceMsgs[0] < cutoff) {
+      this.binanceMsgs.shift();
+    }
+  }
+
+  public updatePeer(id: Exclude<GoldVenueId, 'binance'>, bid: number, ask: number, nowMs: number): void {
+    const p = this.peers[id];
+    if (!p || bid <= 0 || ask < bid) return;
+    const mid = (bid + ask) * 0.5;
+    p.connected = true;
+    p.bid = bid;
+    p.ask = ask;
+    p.mid = mid;
+    p.lastUpdateMs = nowMs;
+
+    if (this.binanceMid > 0) {
+      const rawBasis = this.binanceMid - mid;
+      if (!p.basisInit) {
+        p.basisOffset = rawBasis;
+        p.basisInit = true;
+      } else if (Math.abs(rawBasis - p.basisOffset) < 25) {
+        p.basisOffset = p.basisOffset * 0.985 + rawBasis * 0.015;
+      }
+    }
+
+    const normMid = mid + p.basisOffset;
+    p.history.push({ t: nowMs, normMid });
+    const histCutoff = nowMs - 4000;
+    while (p.history.length > 0 && p.history[0].t < histCutoff) {
+      p.history.shift();
+    }
+
+    p.msgs.push(nowMs);
+    const msgCutoff = nowMs - 1000;
+    while (p.msgs.length > 0 && p.msgs[0] < msgCutoff) {
+      p.msgs.shift();
+    }
+  }
+
+  public getConsensus(nowMs: number, binanceMoveUsd: number = 0): CrossVenueConsensus {
+    const venues: VenueQuote[] = [
+      {
+        id: 'binance',
+        label: PEER_LABELS.binance,
+        connected: this.binanceLastMs > 0 && nowMs - this.binanceLastMs < 3500,
+        bid: this.binanceBid,
+        ask: this.binanceAsk,
+        mid: this.binanceMid,
+        normalizedMid: this.binanceMid,
+        basisOffset: 0,
+        deltaVsBinance: 0,
+        hz: this.binanceMsgs.length,
+        lastUpdateMs: this.binanceLastMs,
+        isStale: this.binanceLastMs === 0 || nowMs - this.binanceLastMs > 3500,
+      },
+    ];
+
+    const freshMids: number[] = [];
+    if (this.binanceMid > 0) freshMids.push(this.binanceMid);
+
+    let activePeerCount = 0;
+    let confirmingLongCount = 0;
+    let confirmingShortCount = 0;
+
+    for (const id of PEER_IDS) {
+      const p = this.peers[id];
+      const isStale = !p.connected || p.lastUpdateMs === 0 || nowMs - p.lastUpdateMs > 3500 || p.mid <= 0;
+      const normMid = p.mid > 0 ? p.mid + p.basisOffset : 0;
+      const deltaVsBinance = normMid > 0 && this.binanceMid > 0 ? Number((normMid - this.binanceMid).toFixed(2)) : 0;
+
+      if (!isStale && normMid > 0) {
+        activePeerCount++;
+        freshMids.push(normMid);
+
+        const target2s = nowMs - 2000;
+        let oldNorm = normMid;
+        for (let i = 0; i < p.history.length; i++) {
+          if (p.history[i].t >= target2s) {
+            oldNorm = p.history[i].normMid;
+            break;
+          }
+        }
+        const move2s = normMid - oldNorm;
+        if (move2s >= 0.12 || deltaVsBinance >= 0.12) confirmingLongCount++;
+        if (move2s <= -0.12 || deltaVsBinance <= -0.12) confirmingShortCount++;
+      }
+
+      const msgCutoff = nowMs - 1000;
+      while (p.msgs.length > 0 && p.msgs[0] < msgCutoff) p.msgs.shift();
+
+      venues.push({
+        id,
+        label: PEER_LABELS[id],
+        connected: p.connected,
+        bid: p.bid,
+        ask: p.ask,
+        mid: p.mid,
+        normalizedMid: Number(normMid.toFixed(2)),
+        basisOffset: Number(p.basisOffset.toFixed(2)),
+        deltaVsBinance,
+        hz: p.msgs.length,
+        lastUpdateMs: p.lastUpdateMs,
+        isStale,
+      });
+    }
+
+    freshMids.sort((a, b) => a - b);
+    const fairValuePrice =
+      freshMids.length > 0
+        ? Number(freshMids[Math.floor(freshMids.length / 2)].toFixed(2))
+        : this.binanceMid;
+    const leadDeltaUsd =
+      this.binanceMid > 0 && fairValuePrice > 0
+        ? Number((fairValuePrice - this.binanceMid).toFixed(2))
+        : 0;
+
+    const direction: 'LONG' | 'SHORT' | 'NEUTRAL' =
+      confirmingLongCount > confirmingShortCount && confirmingLongCount >= 1
+        ? 'LONG'
+        : confirmingShortCount > confirmingLongCount && confirmingShortCount >= 1
+        ? 'SHORT'
+        : 'NEUTRAL';
+
+    const isSingleVenueDivergence =
+      activePeerCount >= 2 &&
+      ((binanceMoveUsd >= 0.35 && confirmingLongCount === 0) ||
+        (binanceMoveUsd <= -0.35 && confirmingShortCount === 0));
+
+    return {
+      activePeerCount,
+      totalPeerCount: PEER_IDS.length,
+      confirmingLongCount,
+      confirmingShortCount,
+      fairValuePrice,
+      leadDeltaUsd,
+      direction,
+      isSingleVenueDivergence,
+      venues,
+    };
+  }
+
+  public clear(): void {
+    this.binanceMid = 0;
+    this.binanceBid = 0;
+    this.binanceAsk = 0;
+    this.binanceLastMs = 0;
+    this.binanceMsgs = [];
+    for (const id of PEER_IDS) {
+      this.peers[id].bid = 0;
+      this.peers[id].ask = 0;
+      this.peers[id].mid = 0;
+      this.peers[id].basisOffset = 0;
+      this.peers[id].basisInit = false;
+      this.peers[id].lastUpdateMs = 0;
+      this.peers[id].msgs = [];
+      this.peers[id].history = [];
+    }
+  }
+}
+
+/**
+ * Models Play.TradeRoyale.com's 1,000ms server batching + 200ms Socket.IO hop + 700ms cubic-ease-out
+ * client animation (`Mt=700`) so traders see the exact unpriced edge on-screen.
+ */
+export class TradeRoyaleGhostTracker {
+  private lastSampleBucketMs: number = 0;
+  private animStartMs: number = 0;
+  private animFromPrice: number = 0;
+  private animToPrice: number = 0;
+  private currentGhostPrice: number = 0;
+
+  public update(
+    nowMs: number,
+    livePrice: number,
+    ringBuffer: RingPriceBuffer,
+    lagOverrideSec: number = 0
+  ): { ghostPrice: number; edgeUsd: number } {
+    if (livePrice <= 0) return { ghostPrice: 0, edgeUsd: 0 };
+
+    if (lagOverrideSec > 0) {
+      const delayed = ringBuffer.getPriceSecondsAgo(nowMs, lagOverrideSec) || livePrice;
+      this.currentGhostPrice = delayed;
+      return {
+        ghostPrice: Number(delayed.toFixed(2)),
+        edgeUsd: Number((livePrice - delayed).toFixed(2)),
+      };
+    }
+
+    const bucketMs = Math.floor(nowMs / 1000) * 1000;
+    if (bucketMs > this.lastSampleBucketMs) {
+      this.lastSampleBucketMs = bucketMs;
+      // TradeRoyale receives the 1s-batched server tick ~200ms late, then eases over 700ms
+      const sampled1200msAgo = ringBuffer.getPriceSecondsAgo(nowMs, 1.2) || livePrice;
+      this.animFromPrice = this.currentGhostPrice > 0 ? this.currentGhostPrice : sampled1200msAgo;
+      this.animToPrice = sampled1200msAgo;
+      this.animStartMs = nowMs;
+    }
+
+    const elapsed = Math.max(0, nowMs - this.animStartMs);
+    const t = Math.min(1, elapsed / 700);
+    const eased = 1 - Math.pow(1 - t, 3);
+    const ghost =
+      this.animFromPrice > 0
+        ? this.animFromPrice + (this.animToPrice - this.animFromPrice) * eased
+        : livePrice;
+    this.currentGhostPrice = ghost;
+
+    return {
+      ghostPrice: Number(ghost.toFixed(2)),
+      edgeUsd: Number((livePrice - ghost).toFixed(2)),
+    };
+  }
+
+  public reset(): void {
+    this.lastSampleBucketMs = 0;
+    this.animStartMs = 0;
+    this.animFromPrice = 0;
+    this.animToPrice = 0;
+    this.currentGhostPrice = 0;
+  }
+}
+
+/**
+ * Predictive Pre-Move Lead Vector:
+ * Combines L5 Order-Flow Imbalance (OFI) queue wipeouts with Multi-Venue Fair Value Lead
+ * to surface directional pressure 150-400ms before Binance's next BBO step.
+ */
+export function computePreMoveLead(
+  ofiScore: number,
+  fairValueLeadUsd: number,
+  bidImbalancePct: number,
+  activePeerCount: number
+): { direction: 'LONG' | 'SHORT' | 'NEUTRAL'; strength: number; reason: string } {
+  const peerBull = activePeerCount >= 2 && fairValueLeadUsd >= 0.12;
+  const peerBear = activePeerCount >= 2 && fairValueLeadUsd <= -0.12;
+  const ofiBull = ofiScore >= 55 && bidImbalancePct >= 62;
+  const ofiBear = ofiScore <= -55 && bidImbalancePct <= 38;
+
+  if ((peerBull && ofiScore >= 20) || ofiBull) {
+    const strength = Math.min(
+      99,
+      Math.round(Math.max(0, ofiScore) * 0.55 + (peerBull ? Math.min(45, fairValueLeadUsd * 120) : 15))
+    );
+    return {
+      direction: 'LONG',
+      strength,
+      reason: peerBull && ofiBull ? 'L5 OFI + PEER LEAD' : ofiBull ? 'L5 BOOK SWEEP' : 'PEER FAIR-VALUE LEAD',
+    };
+  }
+
+  if ((peerBear && ofiScore <= -20) || ofiBear) {
+    const strength = Math.min(
+      99,
+      Math.round(Math.max(0, -ofiScore) * 0.55 + (peerBear ? Math.min(45, Math.abs(fairValueLeadUsd) * 120) : 15))
+    );
+    return {
+      direction: 'SHORT',
+      strength,
+      reason: peerBear && ofiBear ? 'L5 OFI + PEER LEAD' : ofiBear ? 'L5 BOOK SWEEP' : 'PEER FAIR-VALUE LEAD',
+    };
+  }
+
+  return { direction: 'NEUTRAL', strength: 0, reason: '' };
+}
+
+/**
+ * 2-Frame Confirmation Guard for Extreme Single-Frame Price Glitches.
+ * Normal moves (<= $4.50 Gold / <= $250 BTC) pass at 0ms with zero delay.
+ * Extreme single-frame spikes (> $4.50 Gold) require a confirming 2nd tick within 300ms
+ * so phantom exchange/network glitches never corrupt candles or trigger false signals.
+ */
+export class ExtremeTickGlitchGuard {
+  private pendingPrice: number = 0;
+  private pendingTimeMs: number = 0;
+
+  public check(price: number, lastKnownPrice: number, nowMs: number, isGold: boolean, elapsedMs: number = 0): boolean {
+    if (lastKnownPrice <= 0 || elapsedMs > 400) {
+      this.pendingPrice = 0;
+      return true;
+    }
+    const diff = price - lastKnownPrice;
+    const absDiff = Math.abs(diff);
+    const threshold = isGold ? 4.5 : 250;
+    if (absDiff <= threshold) {
+      this.pendingPrice = 0;
+      return true;
+    }
+
+    const confirmTol = isGold ? 1.5 : 80;
+    if (
+      this.pendingPrice > 0 &&
+      nowMs - this.pendingTimeMs <= 300 &&
+      Math.sign(this.pendingPrice - lastKnownPrice) === Math.sign(diff) &&
+      Math.abs(price - this.pendingPrice) <= confirmTol
+    ) {
+      this.pendingPrice = 0;
+      return true;
+    }
+
+    this.pendingPrice = price;
+    this.pendingTimeMs = nowMs;
+    return false;
+  }
+
+  public reset(): void {
+    this.pendingPrice = 0;
+    this.pendingTimeMs = 0;
+  }
+}
+
+/**
  * Early Warning Signal Evaluator powered by Wasm gap computation
  */
 export class SignalEvaluator {
@@ -1145,9 +1771,18 @@ export class SignalEvaluator {
       sellAggressionPct: number;
       net1sDelta: number;
     },
-    suppressWarnings: boolean = false
+    suppressWarnings: boolean = false,
+    goldMicro?: GoldMicrostructureState & {
+      antiFakeoutShield?: boolean;
+      adaptiveAtrThreshold?: boolean;
+    }
   ): SignalState {
     const unpricedGap = wasmComputeGap(currentPrice, delayedPrice);
+    const useGoldShield = !suppressWarnings && Boolean(goldMicro?.antiFakeoutShield);
+    const effectiveGapThreshold =
+      useGoldShield && goldMicro?.adaptiveAtrThreshold && goldMicro.effectiveThreshold > 0
+        ? goldMicro.effectiveThreshold
+        : gapThreshold;
     const isFakeoutRisk = suppressWarnings ? false : stats.total3sVolume < min3sVolume;
     const spot3sDelta = stats.spot3sDelta ?? stats.net3sDelta;
     const futures3sDelta = stats.futures3sDelta ?? 0;
@@ -1252,7 +1887,72 @@ export class SignalEvaluator {
       this.activeImpulse = null;
     }
 
-    if (unpricedGap >= gapThreshold && stats.net3sDelta > 0) {
+    if (unpricedGap >= effectiveGapThreshold && (stats.net3sDelta > 0 || (useGoldShield && goldMicro && goldMicro.ofiScore >= 20))) {
+      let fakeoutReason: FakeoutReason | null = null;
+      let convictionScore = 75;
+
+      if (useGoldShield && goldMicro) {
+        const cons = goldMicro.consensus;
+        const confirmingCount = cons.confirmingLongCount;
+        const activePeers = cons.activePeerCount;
+
+        if (goldMicro.spreadRatio > 5.0 && goldMicro.spreadUsd >= 0.15) {
+          fakeoutReason = 'SPREAD_BLOWOUT';
+        } else if (cons.isSingleVenueDivergence) {
+          fakeoutReason = 'SINGLE_VENUE';
+        } else if (goldMicro.efficiencyRatio < 0.42 && goldMicro.reversals2s >= 3) {
+          fakeoutReason = 'WHIPSAW_CHOP';
+        } else if (stats.net3sDelta < 0 && goldMicro.ofiScore < -25) {
+          fakeoutReason = 'ABSORPTION_TRAP';
+        } else if (
+          stats.total3sVolume < min3sVolume * 0.45 &&
+          confirmingCount < 2 &&
+          Math.abs(goldMicro.ofiScore) < 35
+        ) {
+          fakeoutReason = 'LOW_VOLUME';
+        }
+
+        const edgePart = Math.min(25, Math.round((Math.abs(unpricedGap) / Math.max(0.5, effectiveGapThreshold * 1.5)) * 25));
+        const consPart = activePeers > 0 ? Math.round((confirmingCount / activePeers) * 30) : 15;
+        const erPart = Math.round(goldMicro.efficiencyRatio * 20);
+        const flowPart = Math.round(((stats.net3sDelta > 0 ? 0.5 : 0) + (goldMicro.ofiScore > 0 ? 0.5 : 0)) * 25);
+        convictionScore = Math.max(10, Math.min(99, edgePart + consPart + erPart + flowPart));
+
+        if (fakeoutReason) {
+          const reasonLabel =
+            fakeoutReason === 'SINGLE_VENUE'
+              ? 'SINGLE-VENUE SPIKE'
+              : fakeoutReason === 'WHIPSAW_CHOP'
+              ? `WHIPSAW CHOP (ER ${Math.round(goldMicro.efficiencyRatio * 100)}%)`
+              : fakeoutReason === 'ABSORPTION_TRAP'
+              ? 'ABSORPTION TRAP'
+              : fakeoutReason === 'SPREAD_BLOWOUT'
+              ? 'SPREAD BLOWOUT'
+              : 'LOW VOLUME';
+          return {
+            type: 'FAKEOUT',
+            unpricedGap,
+            currentPrice,
+            delayedPrice,
+            net3sDelta: stats.net3sDelta,
+            spot3sDelta,
+            futures3sDelta,
+            buyAggressionPct: stats.buyAggressionPct,
+            sellAggressionPct: stats.sellAggressionPct,
+            isFakeoutRisk: true,
+            fakeoutReason,
+            convictionScore,
+            confirmingVenues: confirmingCount,
+            activePeerVenues: activePeers,
+            efficiencyRatio: goldMicro.efficiencyRatio,
+            ofiScore: goldMicro.ofiScore,
+            tradeRoyaleGhostPrice: goldMicro.tradeRoyaleGhostPrice,
+            message: `FAKEOUT · ${reasonLabel}`,
+            timestamp: now,
+          };
+        }
+      }
+
       if (!this.activeImpulse || this.activeImpulse.type !== 'LONG') {
         this.activeImpulse = {
           type: 'LONG',
@@ -1262,7 +1962,7 @@ export class SignalEvaluator {
         };
       }
       return {
-        type: isFakeoutRisk ? 'FAKEOUT' : 'LONG',
+        type: !useGoldShield && isFakeoutRisk ? 'FAKEOUT' : 'LONG',
         unpricedGap,
         currentPrice,
         delayedPrice,
@@ -1271,15 +1971,88 @@ export class SignalEvaluator {
         futures3sDelta,
         buyAggressionPct: stats.buyAggressionPct,
         sellAggressionPct: stats.sellAggressionPct,
-        isFakeoutRisk,
-        message: isFakeoutRisk
-          ? `+$${unpricedGap.toFixed(2)} GAP (FAKEOUT RISK / LOW VOL)`
-          : `+$${unpricedGap.toFixed(2)} UNPRICED GAP — CLICK LONG NOW`,
+        isFakeoutRisk: !useGoldShield && isFakeoutRisk,
+        fakeoutReason: !useGoldShield && isFakeoutRisk ? 'LOW_VOLUME' : null,
+        convictionScore,
+        confirmingVenues: goldMicro?.consensus.confirmingLongCount,
+        activePeerVenues: goldMicro?.consensus.activePeerCount,
+        efficiencyRatio: goldMicro?.efficiencyRatio,
+        ofiScore: goldMicro?.ofiScore,
+        tradeRoyaleGhostPrice: goldMicro?.tradeRoyaleGhostPrice,
+        message:
+          !useGoldShield && isFakeoutRisk
+            ? `+$${unpricedGap.toFixed(2)} GAP (FAKEOUT RISK / LOW VOL)`
+            : `+$${unpricedGap.toFixed(2)} UNPRICED GAP — CLICK LONG NOW`,
         timestamp: now,
       };
     }
 
-    if (unpricedGap <= -gapThreshold && stats.net3sDelta < 0) {
+    if (unpricedGap <= -effectiveGapThreshold && (stats.net3sDelta < 0 || (useGoldShield && goldMicro && goldMicro.ofiScore <= -20))) {
+      let fakeoutReason: FakeoutReason | null = null;
+      let convictionScore = 75;
+
+      if (useGoldShield && goldMicro) {
+        const cons = goldMicro.consensus;
+        const confirmingCount = cons.confirmingShortCount;
+        const activePeers = cons.activePeerCount;
+
+        if (goldMicro.spreadRatio > 5.0 && goldMicro.spreadUsd >= 0.15) {
+          fakeoutReason = 'SPREAD_BLOWOUT';
+        } else if (cons.isSingleVenueDivergence) {
+          fakeoutReason = 'SINGLE_VENUE';
+        } else if (goldMicro.efficiencyRatio < 0.42 && goldMicro.reversals2s >= 3) {
+          fakeoutReason = 'WHIPSAW_CHOP';
+        } else if (stats.net3sDelta > 0 && goldMicro.ofiScore > 25) {
+          fakeoutReason = 'ABSORPTION_TRAP';
+        } else if (
+          stats.total3sVolume < min3sVolume * 0.45 &&
+          confirmingCount < 2 &&
+          Math.abs(goldMicro.ofiScore) < 35
+        ) {
+          fakeoutReason = 'LOW_VOLUME';
+        }
+
+        const edgePart = Math.min(25, Math.round((Math.abs(unpricedGap) / Math.max(0.5, effectiveGapThreshold * 1.5)) * 25));
+        const consPart = activePeers > 0 ? Math.round((confirmingCount / activePeers) * 30) : 15;
+        const erPart = Math.round(goldMicro.efficiencyRatio * 20);
+        const flowPart = Math.round(((stats.net3sDelta < 0 ? 0.5 : 0) + (goldMicro.ofiScore < 0 ? 0.5 : 0)) * 25);
+        convictionScore = Math.max(10, Math.min(99, edgePart + consPart + erPart + flowPart));
+
+        if (fakeoutReason) {
+          const reasonLabel =
+            fakeoutReason === 'SINGLE_VENUE'
+              ? 'SINGLE-VENUE SPIKE'
+              : fakeoutReason === 'WHIPSAW_CHOP'
+              ? `WHIPSAW CHOP (ER ${Math.round(goldMicro.efficiencyRatio * 100)}%)`
+              : fakeoutReason === 'ABSORPTION_TRAP'
+              ? 'ABSORPTION TRAP'
+              : fakeoutReason === 'SPREAD_BLOWOUT'
+              ? 'SPREAD BLOWOUT'
+              : 'LOW VOLUME';
+          return {
+            type: 'FAKEOUT',
+            unpricedGap,
+            currentPrice,
+            delayedPrice,
+            net3sDelta: stats.net3sDelta,
+            spot3sDelta,
+            futures3sDelta,
+            buyAggressionPct: stats.buyAggressionPct,
+            sellAggressionPct: stats.sellAggressionPct,
+            isFakeoutRisk: true,
+            fakeoutReason,
+            convictionScore,
+            confirmingVenues: confirmingCount,
+            activePeerVenues: activePeers,
+            efficiencyRatio: goldMicro.efficiencyRatio,
+            ofiScore: goldMicro.ofiScore,
+            tradeRoyaleGhostPrice: goldMicro.tradeRoyaleGhostPrice,
+            message: `FAKEOUT · ${reasonLabel}`,
+            timestamp: now,
+          };
+        }
+      }
+
       if (!this.activeImpulse || this.activeImpulse.type !== 'SHORT') {
         this.activeImpulse = {
           type: 'SHORT',
@@ -1289,7 +2062,7 @@ export class SignalEvaluator {
         };
       }
       return {
-        type: isFakeoutRisk ? 'FAKEOUT' : 'SHORT',
+        type: !useGoldShield && isFakeoutRisk ? 'FAKEOUT' : 'SHORT',
         unpricedGap,
         currentPrice,
         delayedPrice,
@@ -1298,10 +2071,18 @@ export class SignalEvaluator {
         futures3sDelta,
         buyAggressionPct: stats.buyAggressionPct,
         sellAggressionPct: stats.sellAggressionPct,
-        isFakeoutRisk,
-        message: isFakeoutRisk
-          ? `-$${Math.abs(unpricedGap).toFixed(2)} GAP (FAKEOUT RISK / LOW VOL)`
-          : `-$${Math.abs(unpricedGap).toFixed(2)} UNPRICED GAP — CLICK SHORT NOW`,
+        isFakeoutRisk: !useGoldShield && isFakeoutRisk,
+        fakeoutReason: !useGoldShield && isFakeoutRisk ? 'LOW_VOLUME' : null,
+        convictionScore,
+        confirmingVenues: goldMicro?.consensus.confirmingShortCount,
+        activePeerVenues: goldMicro?.consensus.activePeerCount,
+        efficiencyRatio: goldMicro?.efficiencyRatio,
+        ofiScore: goldMicro?.ofiScore,
+        tradeRoyaleGhostPrice: goldMicro?.tradeRoyaleGhostPrice,
+        message:
+          !useGoldShield && isFakeoutRisk
+            ? `-$${Math.abs(unpricedGap).toFixed(2)} GAP (FAKEOUT RISK / LOW VOL)`
+            : `-$${Math.abs(unpricedGap).toFixed(2)} UNPRICED GAP — CLICK SHORT NOW`,
         timestamp: now,
       };
     }
@@ -1317,6 +2098,10 @@ export class SignalEvaluator {
       buyAggressionPct: stats.buyAggressionPct,
       sellAggressionPct: stats.sellAggressionPct,
       isFakeoutRisk,
+      fakeoutReason: null,
+      efficiencyRatio: goldMicro?.efficiencyRatio,
+      ofiScore: goldMicro?.ofiScore,
+      tradeRoyaleGhostPrice: goldMicro?.tradeRoyaleGhostPrice,
       message: 'NEUTRAL / SCANNING ORDER FLOW',
       timestamp: now,
     };

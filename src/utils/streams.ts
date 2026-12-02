@@ -1,5 +1,5 @@
-import { Candle, BookTicker, MarketSymbol, MultiTimeframeCandles, isGoldSymbol } from '../types/terminal';
-import { computeOrderBookLeadPrice, isValidBboSpread } from './engine';
+import { Candle, BookTicker, GoldVenueId, MarketSymbol, MultiTimeframeCandles, isGoldSymbol } from '../types/terminal';
+import { computeOrderBookLeadPrice, ExtremeTickGlitchGuard, isValidBboSpread } from './engine';
 
 /**
  * Zero-allocation fast integer extractor for high-frequency Binance WebSocket frames.
@@ -181,9 +181,21 @@ export interface StreamCallbacks {
     qty: number,
     isBuyerMaker: boolean,
     source: 'spot' | 'futures',
-    exchangeTimeMs: number
+    exchangeTimeMs: number,
+    isBookLead?: boolean
   ) => void;
   onBookTicker: (bookTicker: BookTicker, source: 'spot' | 'futures') => void;
+  onDepthSnapshot?: (
+    bidPrice: number,
+    bidQty: number,
+    askPrice: number,
+    askQty: number,
+    bidDepth5: number,
+    askDepth5: number,
+    timeMs: number
+  ) => void;
+  onPeerQuote?: (id: Exclude<GoldVenueId, 'binance'>, bid: number, ask: number, timeMs: number) => void;
+  onPeerConnection?: (id: Exclude<GoldVenueId, 'binance'>, connected: boolean) => void;
   onConnectionChange: (stream: 'spot' | 'futures', connected: boolean) => void;
   onSimulationChange?: (isSimulated: boolean) => void;
 }
@@ -583,6 +595,7 @@ const STREAM_ENDPOINT_CONFIG: Record<
     // 2: raw @trade, + futuresWs combined race. Captures moves 1.0s-2.5s ahead of TradeRoyale.
     spotPool: [
       'wss://fstream.binance.com/ws/xauusdt@bookTicker',
+      'wss://fstream.binance.com/ws/xauusdt@bookTicker',
       'wss://fstream.binance.com/ws/xauusdt@depth5@0ms',
       'wss://fstream.binance.com/ws/xauusdt@trade',
     ],
@@ -603,10 +616,10 @@ const STREAM_ENDPOINT_CONFIG: Record<
 export class MarketStreamManager {
   private callbacks: StreamCallbacks;
   private symbol: MarketSymbol = 'XAUUSDT';
-  private spotSockets: (WebSocket | null)[] = [null, null, null];
+  private spotSockets: (WebSocket | null)[] = [null, null, null, null];
   private futuresWs: WebSocket | null = null;
   private isDestroyed: boolean = false;
-  private spotReconnectTimers: (ReturnType<typeof setTimeout> | null)[] = [null, null, null];
+  private spotReconnectTimers: (ReturnType<typeof setTimeout> | null)[] = [null, null, null, null];
   private futuresReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private healthMonitorInterval: ReturnType<typeof setInterval> | null = null;
   private isSimulated: boolean = false;
@@ -623,7 +636,7 @@ export class MarketStreamManager {
   private lastAskDepth5: number = 0;
   private lastRealTradeLocalMs: number = 0;
   private lastLivePriceTickLocalMs: number = 0;
-  private lastSpotSocketMsgLocalMs: number[] = [0, 0, 0];
+  private lastSpotSocketMsgLocalMs: number[] = [0, 0, 0, 0];
   private lastFuturesSocketMsgLocalMs: number = 0;
 
   // Monotonic deduplication cursors (shared across redundant sockets for 0ms first-arrival race)
@@ -634,6 +647,7 @@ export class MarketStreamManager {
   private lastFuturesBookUpdateId: number = 0;
   private simMomentum: number = 0;
   private endpointRotationIdx: number = 0;
+  private glitchGuard: ExtremeTickGlitchGuard = new ExtremeTickGlitchGuard();
 
   private boundOnVisibilityChange: () => void;
   private boundOnOnline: () => void;
@@ -701,7 +715,7 @@ export class MarketStreamManager {
     this.lastLivePriceTickLocalMs = Date.now();
 
     const pool = this.activeEndpoints.spotPool;
-    const count = isGoldSymbol(this.symbol) ? 3 : 2;
+    const count = isGoldSymbol(this.symbol) ? 4 : 2;
     for (let i = 0; i < count; i++) {
       this.connectSpotSocket(i, pool[i % pool.length]);
     }
@@ -767,11 +781,12 @@ export class MarketStreamManager {
     }
 
     const pool = this.activeEndpoints.spotPool;
-    // For Gold (XAUUSDT / XAUUSD), race all 3 raw sockets: bookTicker, depth5@0ms, and @trade
+    // For Gold (XAUUSDT / XAUUSD), race 4 raw sockets: 2x independent bookTicker, depth5@0ms, and @trade
     if (isGoldSymbol(this.symbol)) {
       this.connectSpotSocket(0, pool[0]);
       this.connectSpotSocket(1, pool[1]);
       this.connectSpotSocket(2, pool[2]);
+      this.connectSpotSocket(3, pool[3]);
     } else {
       this.endpointRotationIdx = (this.endpointRotationIdx + 1) % pool.length;
       const ep0 = pool[this.endpointRotationIdx];
@@ -786,7 +801,7 @@ export class MarketStreamManager {
   public verifyAndHealConnections(): void {
     if (this.isDestroyed || this.manualSimulationOverride) return;
     const now = Date.now();
-    const activeSpotCount = isGoldSymbol(this.symbol) ? 3 : 2;
+    const activeSpotCount = isGoldSymbol(this.symbol) ? 4 : 2;
     let anyClosed = !this.futuresWs || this.futuresWs.readyState !== WebSocket.OPEN;
     for (let i = 0; i < activeSpotCount; i++) {
       const ws = this.spotSockets[i];
@@ -867,7 +882,7 @@ export class MarketStreamManager {
     const pool = this.activeEndpoints.spotPool;
 
     // 1. Check individual Spot / Raw Exchange sockets for zombie stalls (>3500ms without frames)
-    const activeSpotCount = isGoldSymbol(this.symbol) ? 3 : 2;
+    const activeSpotCount = isGoldSymbol(this.symbol) ? 4 : 2;
     for (let i = 0; i < activeSpotCount; i++) {
       const ws = this.spotSockets[i];
       const lastMsg = this.lastSpotSocketMsgLocalMs[i];
@@ -956,7 +971,15 @@ export class MarketStreamManager {
     const relJump = Math.abs(price - this.lastKnownPrice) / this.lastKnownPrice;
     // Reject anomalous single-frame spikes (>0.4% on Gold ~$14+, >0.8% on BTC) so wicks stay accurate and stable
     const maxRelJump = isGoldSymbol(this.symbol) ? 0.004 : 0.008;
-    return relJump > maxRelJump;
+    if (relJump > maxRelJump) return true;
+    // 2-frame confirmation guard for extreme >$4.50 Gold / >$250 BTC single-frame jumps
+    return !this.glitchGuard.check(
+      price,
+      this.lastKnownPrice,
+      localNow,
+      isGoldSymbol(this.symbol),
+      elapsed
+    );
   }
 
   private processOrderBookLead(
@@ -988,6 +1011,15 @@ export class MarketStreamManager {
         time: timeMs,
       },
       source
+    );
+    this.callbacks.onDepthSnapshot?.(
+      bidPrice,
+      bidQty,
+      askPrice,
+      askQty,
+      effBidDepth5,
+      effAskDepth5,
+      timeMs
     );
 
     const prevBid = this.lastBidPrice;
@@ -1023,10 +1055,11 @@ export class MarketStreamManager {
       this.callbacks.onTradeTick(
         timeMs,
         leadPrice,
-        isGoldSymbol(this.symbol) ? res.sweptQty : 0,
+        0,
         res.isSellSweep,
         source,
-        exchangeTimeMs
+        exchangeTimeMs,
+        true
       );
     }
   }
@@ -1058,23 +1091,35 @@ export class MarketStreamManager {
         if (
           parsed.bidPrice > 0 &&
           parsed.askPrice > 0 &&
-          isValidBboSpread(parsed.bidPrice, parsed.askPrice) &&
-          (this.lastKnownPrice <= 0 ||
-            parsed.bidPrice > this.lastKnownPrice ||
-            parsed.askPrice < this.lastKnownPrice)
+          isValidBboSpread(parsed.bidPrice, parsed.askPrice)
         ) {
-          this.processOrderBookLead(
+          this.callbacks.onDepthSnapshot?.(
             parsed.bidPrice,
             parsed.bidQty,
             parsed.askPrice,
             parsed.askQty,
             this.lastBidDepth5,
             this.lastAskDepth5,
-            parsed.timeMs,
-            parsed.exchangeTimeMs,
-            localNow,
-            'spot'
+            parsed.timeMs
           );
+          if (
+            this.lastKnownPrice <= 0 ||
+            parsed.bidPrice > this.lastKnownPrice ||
+            parsed.askPrice < this.lastKnownPrice
+          ) {
+            this.processOrderBookLead(
+              parsed.bidPrice,
+              parsed.bidQty,
+              parsed.askPrice,
+              parsed.askQty,
+              this.lastBidDepth5,
+              this.lastAskDepth5,
+              parsed.timeMs,
+              parsed.exchangeTimeMs,
+              localNow,
+              'spot'
+            );
+          }
         }
         return;
       }
@@ -1437,7 +1482,7 @@ export class MarketStreamManager {
     } else {
       this.stopSimulationInternal();
       const pool = this.activeEndpoints.spotPool;
-      const count = isGoldSymbol(this.symbol) ? 3 : 2;
+      const count = isGoldSymbol(this.symbol) ? 4 : 2;
       for (let i = 0; i < count; i++) {
         this.connectSpotSocket(i, pool[i % pool.length]);
       }
@@ -1542,5 +1587,492 @@ export class MarketStreamManager {
         'spot'
       );
     }, 60);
+  }
+}
+
+type PeerVenueId = Exclude<GoldVenueId, 'binance'>;
+
+/**
+ * Lightweight, self-healing multi-venue Gold (XAU/USDT) peer WebSocket manager.
+ * Connects to Bitget, Gate.io, Bybit, and Hyperliquid (xyz:GOLD) in parallel for
+ * cross-venue anti-fakeout consensus without ever blocking Binance primary ticks.
+ */
+export class GoldPeerStreamManager {
+  private onQuote: (id: PeerVenueId, bid: number, ask: number, timeMs: number) => void;
+  private onConn: (id: PeerVenueId, connected: boolean) => void;
+  private sockets: Partial<Record<PeerVenueId, WebSocket>> = {};
+  private pingTimers: Partial<Record<PeerVenueId, ReturnType<typeof setInterval>>> = {};
+  private reconnectTimers: Partial<Record<PeerVenueId, ReturnType<typeof setTimeout>>> = {};
+  private backoffMs: Record<PeerVenueId, number> = {
+    bitget: 1000,
+    gate: 1000,
+    bybit: 1000,
+    hyperliquid: 1000,
+  };
+  private lastMsgMs: Record<PeerVenueId, number> = {
+    bitget: 0,
+    gate: 0,
+    bybit: 0,
+    hyperliquid: 0,
+  };
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private isDestroyed: boolean = false;
+  private active: boolean = false;
+  private bybitBook = { bid: 0, ask: 0 };
+
+  constructor(
+    onQuote: (id: PeerVenueId, bid: number, ask: number, timeMs: number) => void,
+    onConn: (id: PeerVenueId, connected: boolean) => void
+  ) {
+    this.onQuote = onQuote;
+    this.onConn = onConn;
+  }
+
+  public start(): void {
+    if (this.active) return;
+    this.isDestroyed = false;
+    this.active = true;
+    this.connectBitget();
+    this.connectGate();
+    this.connectBybit();
+    this.connectHyperliquid();
+    if (this.watchdogTimer) clearInterval(this.watchdogTimer);
+    this.watchdogTimer = setInterval(() => this.runPeerWatchdog(), 5000);
+  }
+
+  public verifyAndHeal(): void {
+    if (this.isDestroyed || !this.active) return;
+    this.runPeerWatchdog(true);
+  }
+
+  private runPeerWatchdog(forceCheck: boolean = false): void {
+    if (this.isDestroyed || !this.active) return;
+    const now = Date.now();
+    const specs: { id: PeerVenueId; staleMs: number; connect: () => void }[] = [
+      { id: 'bitget', staleMs: 14000, connect: () => this.connectBitget() },
+      { id: 'gate', staleMs: 14000, connect: () => this.connectGate() },
+      { id: 'bybit', staleMs: 14000, connect: () => this.connectBybit() },
+      { id: 'hyperliquid', staleMs: 25000, connect: () => this.connectHyperliquid() },
+    ];
+    for (const s of specs) {
+      const ws = this.sockets[s.id];
+      const last = this.lastMsgMs[s.id];
+      const isClosed = !ws || ws.readyState === WebSocket.CLOSED;
+      const isStale = last > 0 && now - last > (forceCheck ? 6000 : s.staleMs);
+      if (isClosed || isStale) {
+        if (ws) {
+          try {
+            ws.onopen = null;
+            ws.onmessage = null;
+            ws.onerror = null;
+            ws.onclose = null;
+            ws.close(1000);
+          } catch {}
+          delete this.sockets[s.id];
+        }
+        this.clearPing(s.id);
+        s.connect();
+      }
+    }
+  }
+
+  public stop(): void {
+    this.active = false;
+    this.isDestroyed = true;
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+    (['bitget', 'gate', 'bybit', 'hyperliquid'] as PeerVenueId[]).forEach((id) => {
+      if (this.pingTimers[id]) {
+        clearInterval(this.pingTimers[id]!);
+        delete this.pingTimers[id];
+      }
+      if (this.reconnectTimers[id]) {
+        clearTimeout(this.reconnectTimers[id]!);
+        delete this.reconnectTimers[id];
+      }
+      const ws = this.sockets[id];
+      if (ws) {
+        try {
+          ws.onopen = null;
+          ws.onmessage = null;
+          ws.onerror = null;
+          ws.onclose = null;
+          ws.close(1000);
+        } catch {}
+        delete this.sockets[id];
+      }
+      this.onConn(id, false);
+    });
+  }
+
+  private scheduleReconnect(id: PeerVenueId, connectFn: () => void): void {
+    if (this.isDestroyed || !this.active) return;
+    if (this.reconnectTimers[id]) clearTimeout(this.reconnectTimers[id]!);
+    const delay = this.backoffMs[id];
+    this.backoffMs[id] = Math.min(5000, Math.round(delay * 1.5));
+    this.reconnectTimers[id] = setTimeout(() => connectFn.call(this), delay);
+  }
+
+  private clearPing(id: PeerVenueId): void {
+    if (this.pingTimers[id]) {
+      clearInterval(this.pingTimers[id]!);
+      delete this.pingTimers[id];
+    }
+  }
+
+  private connectBitget(): void {
+    if (this.isDestroyed || !this.active) return;
+    try {
+      const ws = new WebSocket('wss://ws.bitget.com/v2/ws/public');
+      this.sockets.bitget = ws;
+      ws.onopen = () => {
+        if (this.isDestroyed || !this.active) return;
+        this.backoffMs.bitget = 1000;
+        this.onConn('bitget', true);
+        ws.send(
+          JSON.stringify({
+            op: 'subscribe',
+            args: [{ instType: 'USDT-FUTURES', channel: 'books1', instId: 'XAUUSDT' }],
+          })
+        );
+        this.clearPing('bitget');
+        this.pingTimers.bitget = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) ws.send('ping');
+        }, 25000);
+      };
+      ws.onmessage = (e) => {
+        if (typeof e.data !== 'string' || e.data === 'pong') return;
+        try {
+          const d = JSON.parse(e.data);
+          const x = d.data?.[0];
+          if (x?.bids?.[0] && x?.asks?.[0]) {
+            const bid = parseFloat(x.bids[0][0]);
+            const ask = parseFloat(x.asks[0][0]);
+            if (isValidBboSpread(bid, ask)) {
+              this.lastMsgMs.bitget = Date.now();
+              this.onQuote('bitget', bid, ask, this.lastMsgMs.bitget);
+            }
+          }
+        } catch {}
+      };
+      ws.onerror = () => this.onConn('bitget', false);
+      ws.onclose = () => {
+        this.clearPing('bitget');
+        this.onConn('bitget', false);
+        this.scheduleReconnect('bitget', this.connectBitget);
+      };
+    } catch {
+      this.scheduleReconnect('bitget', this.connectBitget);
+    }
+  }
+
+  private connectGate(): void {
+    if (this.isDestroyed || !this.active) return;
+    try {
+      const ws = new WebSocket('wss://fx-ws.gateio.ws/v4/ws/usdt');
+      this.sockets.gate = ws;
+      ws.onopen = () => {
+        if (this.isDestroyed || !this.active) return;
+        this.backoffMs.gate = 1000;
+        this.onConn('gate', true);
+        ws.send(
+          JSON.stringify({
+            time: Math.floor(Date.now() / 1000),
+            channel: 'futures.book_ticker',
+            event: 'subscribe',
+            payload: ['XAU_USDT'],
+          })
+        );
+        this.clearPing('gate');
+        this.pingTimers.gate = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                time: Math.floor(Date.now() / 1000),
+                channel: 'futures.ping',
+              })
+            );
+          }
+        }, 20000);
+      };
+      ws.onmessage = (e) => {
+        if (typeof e.data !== 'string') return;
+        try {
+          const d = JSON.parse(e.data);
+          if (d.channel === 'futures.book_ticker' && d.event === 'update' && d.result) {
+            const bid = parseFloat(d.result.b);
+            const ask = parseFloat(d.result.a);
+            if (isValidBboSpread(bid, ask)) {
+              this.lastMsgMs.gate = Date.now();
+              this.onQuote('gate', bid, ask, this.lastMsgMs.gate);
+            }
+          }
+        } catch {}
+      };
+      ws.onerror = () => this.onConn('gate', false);
+      ws.onclose = () => {
+        this.clearPing('gate');
+        this.onConn('gate', false);
+        this.scheduleReconnect('gate', this.connectGate);
+      };
+    } catch {
+      this.scheduleReconnect('gate', this.connectGate);
+    }
+  }
+
+  private connectBybit(): void {
+    if (this.isDestroyed || !this.active) return;
+    try {
+      const ws = new WebSocket('wss://stream.bybit.com/v5/public/linear');
+      this.sockets.bybit = ws;
+      this.bybitBook = { bid: 0, ask: 0 };
+      ws.onopen = () => {
+        if (this.isDestroyed || !this.active) return;
+        this.backoffMs.bybit = 1000;
+        this.onConn('bybit', true);
+        ws.send(JSON.stringify({ op: 'subscribe', args: ['orderbook.1.XAUUSDT'] }));
+        this.clearPing('bybit');
+        this.pingTimers.bybit = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ op: 'ping' }));
+        }, 18000);
+      };
+      ws.onmessage = (e) => {
+        if (typeof e.data !== 'string') return;
+        try {
+          const d = JSON.parse(e.data);
+          if (d.topic === 'orderbook.1.XAUUSDT' && d.data) {
+            if (Array.isArray(d.data.b)) {
+              const bestB = d.data.b.find((lvl: [string, string]) => parseFloat(lvl[1]) > 0);
+              if (bestB) this.bybitBook.bid = parseFloat(bestB[0]);
+            }
+            if (Array.isArray(d.data.a)) {
+              const bestA = d.data.a.find((lvl: [string, string]) => parseFloat(lvl[1]) > 0);
+              if (bestA) this.bybitBook.ask = parseFloat(bestA[0]);
+            }
+            if (isValidBboSpread(this.bybitBook.bid, this.bybitBook.ask)) {
+              this.lastMsgMs.bybit = Date.now();
+              this.onQuote('bybit', this.bybitBook.bid, this.bybitBook.ask, this.lastMsgMs.bybit);
+            }
+          }
+        } catch {}
+      };
+      ws.onerror = () => this.onConn('bybit', false);
+      ws.onclose = () => {
+        this.clearPing('bybit');
+        this.onConn('bybit', false);
+        this.scheduleReconnect('bybit', this.connectBybit);
+      };
+    } catch {
+      this.scheduleReconnect('bybit', this.connectBybit);
+    }
+  }
+
+  private connectHyperliquid(): void {
+    if (this.isDestroyed || !this.active) return;
+    try {
+      const ws = new WebSocket('wss://api.hyperliquid.xyz/ws');
+      this.sockets.hyperliquid = ws;
+      ws.onopen = () => {
+        if (this.isDestroyed || !this.active) return;
+        this.backoffMs.hyperliquid = 1000;
+        this.onConn('hyperliquid', true);
+        ws.send(
+          JSON.stringify({
+            method: 'subscribe',
+            subscription: { type: 'bbo', coin: 'xyz:GOLD' },
+          })
+        );
+        this.clearPing('hyperliquid');
+        this.pingTimers.hyperliquid = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ method: 'ping' }));
+        }, 30000);
+      };
+      ws.onmessage = (e) => {
+        if (typeof e.data !== 'string') return;
+        try {
+          const d = JSON.parse(e.data);
+          if (d.channel === 'bbo' && d.data?.bbo?.[0] && d.data?.bbo?.[1]) {
+            const bid = parseFloat(d.data.bbo[0].px);
+            const ask = parseFloat(d.data.bbo[1].px);
+            if (isValidBboSpread(bid, ask)) {
+              this.lastMsgMs.hyperliquid = Date.now();
+              this.onQuote('hyperliquid', bid, ask, this.lastMsgMs.hyperliquid);
+            }
+          }
+        } catch {}
+      };
+      ws.onerror = () => this.onConn('hyperliquid', false);
+      ws.onclose = () => {
+        this.clearPing('hyperliquid');
+        this.onConn('hyperliquid', false);
+        this.scheduleReconnect('hyperliquid', this.connectHyperliquid);
+      };
+    } catch {
+      this.scheduleReconnect('hyperliquid', this.connectHyperliquid);
+    }
+  }
+}
+
+/**
+ * Runs MarketStreamManager + GoldPeerStreamManager inside a Dedicated Web Worker
+ * so WebSocket parsing and peer feeds never suffer main-thread canvas stalls or
+ * background-tab timer throttling. Transparently falls back to in-thread if Workers
+ * are unavailable.
+ */
+export class WorkerStreamBridge {
+  private callbacks: StreamCallbacks;
+  private worker: Worker | null = null;
+  private fallbackManager: MarketStreamManager | null = null;
+  private fallbackPeers: GoldPeerStreamManager | null = null;
+  private isWorkerMode: boolean = false;
+  private symbol: MarketSymbol;
+
+  constructor(callbacks: StreamCallbacks, initialSymbol: MarketSymbol = 'XAUUSDT') {
+    this.callbacks = callbacks;
+    this.symbol = initialSymbol;
+  }
+
+  public isUsingWorker(): boolean {
+    return this.isWorkerMode;
+  }
+
+  public connect(): void {
+    if (typeof Worker !== 'undefined') {
+      try {
+        const worker = new Worker(new URL('../workers/marketStreamWorker.ts', import.meta.url), {
+          type: 'module',
+        });
+        this.worker = worker;
+        this.isWorkerMode = true;
+        worker.onmessage = (ev: MessageEvent) => {
+          const msg = ev.data;
+          if (!msg || !msg.type) return;
+          if (msg.type === 'tick') {
+            this.callbacks.onTradeTick(
+              msg.timeMs,
+              msg.price,
+              msg.qty,
+              msg.isBuyerMaker,
+              msg.source,
+              msg.exchangeTimeMs,
+              msg.isBookLead
+            );
+          } else if (msg.type === 'book') {
+            this.callbacks.onBookTicker(msg.bookTicker, msg.source);
+          } else if (msg.type === 'depth') {
+            this.callbacks.onDepthSnapshot?.(
+              msg.bidPrice,
+              msg.bidQty,
+              msg.askPrice,
+              msg.askQty,
+              msg.bidDepth5,
+              msg.askDepth5,
+              msg.timeMs
+            );
+          } else if (msg.type === 'peer') {
+            this.callbacks.onPeerQuote?.(msg.id, msg.bid, msg.ask, msg.timeMs);
+          } else if (msg.type === 'peerConn') {
+            this.callbacks.onPeerConnection?.(msg.id, msg.connected);
+          } else if (msg.type === 'conn') {
+            this.callbacks.onConnectionChange(msg.stream, msg.connected);
+          } else if (msg.type === 'sim') {
+            this.callbacks.onSimulationChange?.(msg.isSimulated);
+          }
+        };
+        worker.onerror = () => {
+          // Fallback to in-thread if worker fails to load
+          this.isWorkerMode = false;
+          this.worker?.terminate();
+          this.worker = null;
+          this.startInThreadFallback();
+        };
+        worker.postMessage({ cmd: 'connect', symbol: this.symbol });
+        return;
+      } catch {
+        this.isWorkerMode = false;
+      }
+    }
+    this.startInThreadFallback();
+  }
+
+  private startInThreadFallback(): void {
+    if (this.fallbackManager) return;
+    this.fallbackManager = new MarketStreamManager(this.callbacks, this.symbol);
+    this.fallbackManager.connect();
+    if (isGoldSymbol(this.symbol)) {
+      this.fallbackPeers = new GoldPeerStreamManager(
+        (id, bid, ask, timeMs) => this.callbacks.onPeerQuote?.(id, bid, ask, timeMs),
+        (id, conn) => this.callbacks.onPeerConnection?.(id, conn)
+      );
+      this.fallbackPeers.start();
+    }
+  }
+
+  public setSymbol(symbol: MarketSymbol, anchorPrice: number = 0): void {
+    this.symbol = symbol;
+    if (this.worker) {
+      this.worker.postMessage({ cmd: 'setSymbol', symbol, anchorPrice });
+    } else if (this.fallbackManager) {
+      this.fallbackManager.setSymbol(symbol, anchorPrice);
+      if (isGoldSymbol(symbol)) {
+        this.fallbackPeers?.start();
+      } else {
+        this.fallbackPeers?.stop();
+      }
+    }
+  }
+
+  public setAnchorPrice(price: number): void {
+    if (this.worker) {
+      this.worker.postMessage({ cmd: 'setAnchorPrice', price });
+    } else {
+      this.fallbackManager?.setAnchorPrice(price);
+    }
+  }
+
+  public reconnectNow(): void {
+    if (this.worker) {
+      this.worker.postMessage({ cmd: 'reconnectNow' });
+    } else {
+      this.fallbackManager?.reconnectNow();
+    }
+  }
+
+  public verifyAndHealConnections(): void {
+    if (this.worker) {
+      this.worker.postMessage({ cmd: 'verifyAndHeal' });
+    } else {
+      this.fallbackManager?.verifyAndHealConnections();
+    }
+  }
+
+  public setSimulationMode(enabled: boolean, isManual: boolean = true): void {
+    if (this.worker) {
+      this.worker.postMessage({ cmd: 'setSimulation', enabled, isManual });
+    } else {
+      this.fallbackManager?.setSimulationMode(enabled, isManual);
+    }
+  }
+
+  public injectImpulse(direction: 'long' | 'short', amountUsd: number = 42): void {
+    if (this.worker) {
+      this.worker.postMessage({ cmd: 'injectImpulse', direction, amountUsd });
+    } else {
+      this.fallbackManager?.injectImpulse(direction, amountUsd);
+    }
+  }
+
+  public disconnect(): void {
+    if (this.worker) {
+      this.worker.postMessage({ cmd: 'disconnect' });
+      this.worker.terminate();
+      this.worker = null;
+    }
+    this.fallbackManager?.disconnect();
+    this.fallbackManager = null;
+    this.fallbackPeers?.stop();
+    this.fallbackPeers = null;
   }
 }

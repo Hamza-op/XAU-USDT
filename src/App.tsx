@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BookTicker,
   Candle,
+  GoldMicrostructureState,
   hasLiquidityOverlay,
   isGoldSymbol,
   LiquidityState,
@@ -17,6 +18,11 @@ import {
   RollingDeltaTracker,
   SignalEvaluator,
   LiquidityTracker,
+  TickEfficiencyTracker,
+  OrderFlowImbalanceTracker,
+  CrossVenueConsensusTracker,
+  TradeRoyaleGhostTracker,
+  computePreMoveLead,
   computeClosingPressure,
   computeEffectiveLeadReferencePrice,
   wasmComputeGap,
@@ -28,12 +34,13 @@ import {
   clearPersistedSession,
 } from './utils/engine';
 import {
-  MarketStreamManager,
+  WorkerStreamBridge,
   fetchHistoricalBootstrap,
   fetchRecentKlinesBackfill,
   fetchMultiTimeframeGoldCandles,
   clockCalibrator,
 } from './utils/streams';
+import { AudioSniperEngine } from './utils/audio';
 import { UnifiedHeader, UnifiedHeaderRef } from './components/UnifiedHeader';
 import { ChartContainer, ChartContainerRef } from './components/ChartContainer';
 import { RightTelemetryPanel } from './components/RightTelemetryPanel';
@@ -125,6 +132,13 @@ export default function App() {
   );
   const deltaTrackerRef = useRef<RollingDeltaTracker>(new RollingDeltaTracker());
   const signalEvaluatorRef = useRef<SignalEvaluator>(new SignalEvaluator());
+  const efficiencyTrackerRef = useRef<TickEfficiencyTracker>(new TickEfficiencyTracker());
+  const ofiTrackerRef = useRef<OrderFlowImbalanceTracker>(new OrderFlowImbalanceTracker());
+  const consensusTrackerRef = useRef<CrossVenueConsensusTracker>(new CrossVenueConsensusTracker());
+  const ghostTrackerRef = useRef<TradeRoyaleGhostTracker>(new TradeRoyaleGhostTracker());
+  const audioSniperRef = useRef<AudioSniperEngine>(new AudioSniperEngine());
+  const lastZeroMsEvalRef = useRef<number>(0);
+  const lastSignalTypeRef = useRef<string>('NEUTRAL');
   const liquidityTrackerRef = useRef<LiquidityTracker>((() => {
     const tracker = new LiquidityTracker();
     if (initialSessionRef.current?.sweptPoolIds?.length) {
@@ -135,7 +149,7 @@ export default function App() {
     }
     return tracker;
   })());
-  const streamManagerRef = useRef<MarketStreamManager | null>(null);
+  const streamManagerRef = useRef<WorkerStreamBridge | null>(null);
   const chartRef = useRef<ChartContainerRef | null>(null);
   const headerRef = useRef<UnifiedHeaderRef | null>(null);
   const bookTickerRef = useRef<BookTicker | null>(null);
@@ -433,6 +447,10 @@ export default function App() {
     ringBufferRef.current.clear();
     deltaTrackerRef.current.clear();
     signalEvaluatorRef.current.reset();
+    efficiencyTrackerRef.current.clear();
+    ofiTrackerRef.current.clear();
+    consensusTrackerRef.current.clear();
+    ghostTrackerRef.current.reset();
     liquidityTrackerRef.current.reset();
     bookTickerRef.current = null;
     lastSpotPriceRef.current = 0;
@@ -472,6 +490,10 @@ export default function App() {
     ringBufferRef.current.clear();
     deltaTrackerRef.current.clear();
     signalEvaluatorRef.current.reset();
+    efficiencyTrackerRef.current.clear();
+    ofiTrackerRef.current.clear();
+    consensusTrackerRef.current.clear();
+    ghostTrackerRef.current.reset();
     liquidityTrackerRef.current.reset();
     bookTickerRef.current = null;
     lastSpotPriceRef.current = 0;
@@ -535,6 +557,22 @@ export default function App() {
         handleFitChart();
       } else if (e.key === 's' || e.key === 'S') {
         handleReconnectStream();
+      } else if (e.key === 'm' || e.key === 'M') {
+        const nextAudio = !(configRef.current.audioAlerts === true);
+        audioSniperRef.current.setEnabled(nextAudio);
+        const merged = { ...configRef.current, audioAlerts: nextAudio };
+        configRef.current = merged;
+        setConfig(merged);
+      } else if (e.key === 't' || e.key === 'T') {
+        const nextMode = configRef.current.renderMode === 'smooth' ? 'turbo' : 'smooth';
+        const merged = { ...configRef.current, renderMode: nextMode as 'turbo' | 'smooth' };
+        configRef.current = merged;
+        setConfig(merged);
+      } else if (e.key === 'l' || e.key === 'L') {
+        const nextGhost = configRef.current.showTradeRoyaleGhost === false;
+        const merged = { ...configRef.current, showTradeRoyaleGhost: nextGhost };
+        configRef.current = merged;
+        setConfig(merged);
       } else if (e.key === 'f' || e.key === 'F') {
         if (!document.fullscreenElement) {
           document.documentElement.requestFullscreen().catch(() => {});
@@ -603,13 +641,73 @@ export default function App() {
     });
   }, []);
 
-  // Initialize WebSockets and Zero-Latency Data Pipeline
+  // Sync audio engine state with persisted config
+  useEffect(() => {
+    audioSniperRef.current.setEnabled(config.audioAlerts === true);
+  }, [config.audioAlerts]);
+
+  const computeMicrostructure = useCallback((nowMs: number, price: number): GoldMicrostructureState => {
+    const localNow = Date.now();
+    const cfg = configRef.current;
+    const eff = efficiencyTrackerRef.current.compute(localNow, 2000);
+    const ofi = ofiTrackerRef.current.computeOfi(localNow, 1500);
+    const consensus = consensusTrackerRef.current.getConsensus(localNow, eff.netMove);
+    const closing = computeClosingPressure(bookTickerRef.current);
+    const preMoveLead = computePreMoveLead(
+      ofi.ofiScore,
+      consensus.leadDeltaUsd,
+      closing.bidImbalancePct,
+      consensus.activePeerCount
+    );
+    const ghost = ghostTrackerRef.current.update(
+      nowMs,
+      price,
+      ringBufferRef.current,
+      cfg.lagSeconds
+    );
+
+    const candles = candleManagerRef.current.getCandles();
+    let atrSum = 0;
+    let atrCount = 0;
+    const start = Math.max(0, candles.length - 14);
+    for (let i = start; i < candles.length; i++) {
+      const c = candles[i];
+      const prevClose = i > 0 ? candles[i - 1].close : c.open;
+      const tr = Math.max(c.high - c.low, Math.abs(c.high - prevClose), Math.abs(c.low - prevClose));
+      atrSum += tr;
+      atrCount++;
+    }
+    const atr1m = atrCount > 0 ? Number((atrSum / atrCount).toFixed(2)) : 0.9;
+    const volatilityRegime: GoldMicrostructureState['volatilityRegime'] =
+      atr1m >= 3.2 ? 'EXTREME' : atr1m >= 2.0 ? 'HIGH' : atr1m >= 0.8 ? 'NORMAL' : 'CALM';
+    const effectiveThreshold = cfg.adaptiveAtrThreshold !== false
+      ? Number(Math.max(cfg.gapThreshold, Math.min(cfg.gapThreshold * 2.2, atr1m * 0.85)).toFixed(2))
+      : cfg.gapThreshold;
+
+    return {
+      efficiencyRatio: eff.efficiencyRatio,
+      reversals2s: eff.reversals,
+      velocityUsdPerSec: eff.velocityUsdPerSec,
+      ofiScore: ofi.ofiScore,
+      spreadUsd: ofi.spreadUsd,
+      spreadRatio: ofi.spreadRatio,
+      atr1m,
+      volatilityRegime,
+      effectiveThreshold,
+      tradeRoyaleGhostPrice: ghost.ghostPrice,
+      tradeRoyaleEdgeUsd: ghost.edgeUsd,
+      consensus,
+      preMoveLead,
+    };
+  }, []);
+
+  // Initialize WebSockets and Zero-Latency Data Pipeline (inside Dedicated Web Worker)
   useEffect(() => {
     clockCalibrator.start();
 
-    const streamManager = new MarketStreamManager(
+    const streamManager = new WorkerStreamBridge(
       {
-        onTradeTick: (timeMs, price, qty, isBuyerMaker, source, exchangeTimeMs) => {
+        onTradeTick: (timeMs, price, qty, isBuyerMaker, source, exchangeTimeMs, isBookLead) => {
           if (exchangeTimeMs > 0) {
             lastExchangeLatencyRef.current = clockCalibrator.getCalibratedLatency(exchangeTimeMs);
           }
@@ -620,7 +718,8 @@ export default function App() {
             lastFuturesPriceRef.current = price;
           }
 
-          if (qty > 0) {
+          // Strictly separate real @trade executions from @bookTicker/@depth5@0ms BBO lead
+          if (!isBookLead && qty > 0) {
             deltaTrackerRef.current.addTrade(timeMs, price, qty, isBuyerMaker, source);
           }
 
@@ -632,8 +731,6 @@ export default function App() {
             lastPrimaryTickLocalMsRef.current = localNow;
           }
 
-          // For Main GOLD (XAUUSD), all 4 parallel sockets (raw bookTicker, raw depth5@0ms, raw trade, and combined stream)
-          // are monotonically deduplicated in MarketStreamManager — whichever socket arrives first drives the chart at 0ms!
           const shouldDriveChart =
             isGoldSymbol(activeSymbol)
               ? true
@@ -641,16 +738,23 @@ export default function App() {
 
           if (shouldDriveChart) {
             ringBufferRef.current.push(timeMs, price);
+            efficiencyTrackerRef.current.push(localNow, price);
+            consensusTrackerRef.current.updateBinance(
+              price,
+              bookTickerRef.current?.bidPrice || price,
+              bookTickerRef.current?.askPrice || price,
+              localNow
+            );
+
             const { candle, gapMissedMinutes } = candleManagerRef.current.updateTick(
               timeMs,
               price,
-              qty
+              isBookLead ? 0 : qty
             );
             if (isGoldSymbol(activeSymbol)) {
-              liquidityTrackerRef.current.updateHtfWithLiveTick(timeMs, price, qty);
+              liquidityTrackerRef.current.updateHtfWithLiveTick(timeMs, price, isBookLead ? 0 : qty);
             }
             if (gapMissedMinutes > 0) {
-              // Immediately render bridged timeline with zero holes & heal with official Binance klines
               chartRef.current?.setAllCandles(candleManagerRef.current.getCandles(), false);
               syncRecentBackfill(activeSymbol, true);
             } else {
@@ -672,6 +776,38 @@ export default function App() {
               instantGap,
               lastExchangeLatencyRef.current
             );
+
+            // 0ms Event-Driven Signal Evaluation Fast-Path
+            const isNeutral = lastSignalTypeRef.current === 'NEUTRAL';
+            if (!isNeutral || Math.abs(instantGap) >= configRef.current.gapThreshold * 0.85 || localNow - lastZeroMsEvalRef.current >= 16) {
+              lastZeroMsEvalRef.current = localNow;
+              const isGold = isGoldSymbol(activeSymbol);
+              const micro = isGold ? computeMicrostructure(timeMs, price) : undefined;
+              const deltaStats = deltaTrackerRef.current.computeStats(timeMs);
+              const evaluated = signalEvaluatorRef.current.evaluate(
+                timeMs,
+                price,
+                refPrice,
+                configRef.current.gapThreshold,
+                configRef.current.min3sVolume,
+                deltaStats,
+                false,
+                micro
+                  ? {
+                      ...micro,
+                      antiFakeoutShield: configRef.current.antiFakeoutShield !== false,
+                      adaptiveAtrThreshold: configRef.current.adaptiveAtrThreshold !== false,
+                    }
+                  : undefined
+              );
+              if (evaluated.type !== lastSignalTypeRef.current) {
+                lastSignalTypeRef.current = evaluated.type;
+                setSignalState(evaluated);
+                if (configRef.current.audioAlerts) {
+                  audioSniperRef.current.playSignal(evaluated.type);
+                }
+              }
+            }
           }
         },
         onBookTicker: (bt) => {
@@ -679,6 +815,15 @@ export default function App() {
           const total = (bt.bidQty || 0) + (bt.askQty || 0);
           const bidPct = total > 0 ? ((bt.bidQty || 0) / total) * 100 : 50;
           chartRef.current?.updateBookPressure?.(bidPct, bt.bidPrice, bt.askPrice);
+        },
+        onDepthSnapshot: (bidPrice, bidQty, askPrice, askQty, bidDepth5, askDepth5, _timeMs) => {
+          ofiTrackerRef.current.updateBook(Date.now(), bidPrice, bidQty, askPrice, askQty, bidDepth5, askDepth5);
+        },
+        onPeerQuote: (id, bid, ask, _timeMs) => {
+          consensusTrackerRef.current.updatePeer(id, bid, ask, Date.now());
+        },
+        onPeerConnection: (id, connected) => {
+          consensusTrackerRef.current.setPeerConnected(id, connected);
         },
         onConnectionChange: (stream, connected) => {
           if (stream === 'spot') setSpotConnected(connected);
@@ -840,8 +985,30 @@ export default function App() {
         configRef.current.lagSeconds
       );
 
+      const isGold = isGoldSymbol(configRef.current.symbol);
+      const micro = isGold && curPrice > 0 ? computeMicrostructure(exchangeNow, curPrice) : undefined;
+      const ghostOrDelayedPrice =
+        isGold && configRef.current.showTradeRoyaleGhost !== false && micro && micro.tradeRoyaleGhostPrice > 0
+          ? micro.tradeRoyaleGhostPrice
+          : delPrice;
+
       if (chartRef.current && curPrice > 0) {
-        chartRef.current.updatePriceLines(curPrice, delPrice);
+        chartRef.current.updatePriceLines(curPrice, ghostOrDelayedPrice);
+        if (micro) {
+          chartRef.current.updateMicrostructureHud?.(
+            micro.efficiencyRatio,
+            micro.consensus.activePeerCount,
+            micro.consensus.totalPeerCount,
+            micro.consensus.isSingleVenueDivergence,
+            micro.preMoveLead
+          );
+          headerRef.current?.updateEdgeTelemetry?.(
+            micro.tradeRoyaleEdgeUsd,
+            micro.consensus.activePeerCount,
+            micro.consensus.totalPeerCount,
+            micro.consensus.isSingleVenueDivergence
+          );
+        }
       }
 
       const deltaStats = deltaTrackerRef.current.computeStats(exchangeNow);
@@ -867,7 +1034,7 @@ export default function App() {
         scheduleBackgroundPersist();
       }
 
-      const suppressWarnings = isGoldSymbol(configRef.current.symbol);
+      const suppressWarnings = isGold && configRef.current.antiFakeoutShield === false;
       const evaluatedSignal = signalEvaluatorRef.current.evaluate(
         exchangeNow,
         curPrice,
@@ -875,8 +1042,16 @@ export default function App() {
         configRef.current.gapThreshold,
         configRef.current.min3sVolume,
         deltaStats,
-        suppressWarnings
+        suppressWarnings,
+        micro
+          ? {
+              ...micro,
+              antiFakeoutShield: configRef.current.antiFakeoutShield !== false,
+              adaptiveAtrThreshold: configRef.current.adaptiveAtrThreshold !== false,
+            }
+          : undefined
       );
+      lastSignalTypeRef.current = evaluatedSignal.type;
 
       const currentSecInMin = (exchangeNow / 1000) % 60;
       const countdown = 60 - currentSecInMin;
@@ -920,6 +1095,8 @@ export default function App() {
           futuresBasis,
           trailPrices: ringBufferRef.current.getTrailPrices(exchangeNow),
           liquidity: liqState,
+          microstructure: micro,
+          workerActive: streamManagerRef.current?.isUsingWorker() ?? false,
         });
       }
     };
@@ -963,6 +1140,9 @@ export default function App() {
         onFitChart={handleFitChart}
         onReconnectStream={handleReconnectStream}
         onToggleLiquidity={handleToggleLiquidity}
+        onToggleAudio={() => handleConfigChange({ audioAlerts: !(configRef.current.audioAlerts === true) })}
+        audioAlerts={config.audioAlerts === true}
+        workerActive={telemetry.workerActive ?? false}
         onToggleDrawer={handleToggleDrawer}
         isDrawerOpen={isDrawerOpen}
       />
@@ -974,6 +1154,14 @@ export default function App() {
             symbol={config.symbol}
             candles={candleManagerRef.current.getCandles()}
             lagSeconds={config.lagSeconds}
+            renderMode={config.renderMode || 'turbo'}
+            showTradeRoyaleGhost={config.showTradeRoyaleGhost !== false}
+            onToggleRenderMode={() =>
+              handleConfigChange({ renderMode: configRef.current.renderMode === 'smooth' ? 'turbo' : 'smooth' })
+            }
+            onToggleGhostLine={() =>
+              handleConfigChange({ showTradeRoyaleGhost: configRef.current.showTradeRoyaleGhost === false })
+            }
             showLiquidity={hasLiquidityOverlay(config.symbol) && config.showLiquidity !== false}
             liquidityTfFilter={config.liquidityTfFilter || 'ALL'}
             onChangeLiquidityTfFilter={handleChangeLiquidityTfFilter}

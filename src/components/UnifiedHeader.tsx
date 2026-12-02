@@ -16,11 +16,14 @@ import {
   Maximize2,
   ZoomIn,
   RefreshCw,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 
 export interface UnifiedHeaderRef {
   updateInstantReadout: (price: number, gap: number, latencyMs: number) => void;
   updateCountdown: (candleCountdownSec: number, closingSide: 'bull' | 'bear' | 'neutral') => void;
+  updateEdgeTelemetry?: (edgeUsd: number, activePeers: number, totalPeers: number, isDivergence: boolean) => void;
 }
 
 interface UnifiedHeaderProps {
@@ -39,6 +42,9 @@ interface UnifiedHeaderProps {
   onFitChart: () => void;
   onReconnectStream: () => void;
   onToggleLiquidity: () => void;
+  onToggleAudio?: () => void;
+  audioAlerts?: boolean;
+  workerActive?: boolean;
   onToggleDrawer: () => void;
   isDrawerOpen: boolean;
 }
@@ -62,6 +68,9 @@ export const UnifiedHeader = memo(
         onFitChart,
         onReconnectStream,
         onToggleLiquidity,
+        onToggleAudio,
+        audioAlerts = false,
+        workerActive = false,
         onToggleDrawer,
         isDrawerOpen,
       },
@@ -69,6 +78,7 @@ export const UnifiedHeader = memo(
     ) => {
       const priceSpanRef = useRef<HTMLSpanElement>(null);
       const gapSpanRef = useRef<HTMLSpanElement>(null);
+      const edgeSpanRef = useRef<HTMLSpanElement>(null);
       const latencySpanRef = useRef<HTMLSpanElement>(null);
       const countdownWrapRef = useRef<HTMLDivElement>(null);
       const countdownTextRef = useRef<HTMLSpanElement>(null);
@@ -132,6 +142,19 @@ export const UnifiedHeader = memo(
             } else if (closingSideRef.current.textContent !== '') {
               closingSideRef.current.textContent = '';
             }
+          }
+        },
+        updateEdgeTelemetry: (edgeUsd: number, activePeers: number, totalPeers: number, isDivergence: boolean) => {
+          if (edgeSpanRef.current) {
+            const sign = edgeUsd >= 0 ? '+' : '-';
+            edgeSpanRef.current.textContent = `EDGE ${sign}$${Math.abs(edgeUsd).toFixed(2)} · ${
+              isDivergence ? `DIV ${activePeers}/${totalPeers}` : `${activePeers}/${totalPeers} SYNC`
+            }`;
+            edgeSpanRef.current.className = isDivergence
+              ? 'text-[10px] font-bold text-amber-300 tabular-nums'
+              : activePeers >= 2
+              ? 'text-[10px] font-bold text-cyan-300 tabular-nums'
+              : 'text-[10px] text-slate-400 tabular-nums';
           }
         },
       }));
@@ -272,7 +295,11 @@ export const UnifiedHeader = memo(
               className="flex items-center gap-2 px-3 py-1 rounded-md bg-[#10B981] text-black font-extrabold text-xs tracking-wider shadow-[0_0_16px_rgba(16,185,129,0.7)] whitespace-nowrap shrink-0"
             >
               <TrendingUp className="w-4 h-4 stroke-[3]" />
-              <span>CLICK LONG NOW {formattedGap}</span>
+              <span>
+                CLICK LONG NOW {formattedGap}
+                {signalState.convictionScore ? ` · ${signalState.convictionScore}%` : ''}
+                {signalState.activePeerVenues ? ` · ${signalState.confirmingVenues ?? 0}/${signalState.activePeerVenues}` : ''}
+              </span>
             </div>
           ) : isShort ? (
             <div
@@ -280,7 +307,11 @@ export const UnifiedHeader = memo(
               className="flex items-center gap-2 px-3 py-1 rounded-md bg-[#F43F5E] text-white font-extrabold text-xs tracking-wider shadow-[0_0_16px_rgba(244,63,94,0.7)] whitespace-nowrap shrink-0"
             >
               <TrendingDown className="w-4 h-4 stroke-[3]" />
-              <span>CLICK SHORT NOW {formattedGap}</span>
+              <span>
+                CLICK SHORT NOW {formattedGap}
+                {signalState.convictionScore ? ` · ${signalState.convictionScore}%` : ''}
+                {signalState.activePeerVenues ? ` · ${signalState.confirmingVenues ?? 0}/${signalState.activePeerVenues}` : ''}
+              </span>
             </div>
           ) : isTakeProfit ? (
             <div
@@ -290,13 +321,13 @@ export const UnifiedHeader = memo(
               <AlertTriangle className="w-4 h-4 stroke-[3]" />
               <span>MOMENTUM DYING — TAKE PROFIT</span>
             </div>
-          ) : isFakeout && !isGold ? (
+          ) : isFakeout ? (
             <div
               data-testid="signal-banner"
-              className="flex items-center gap-2 px-2.5 py-1 rounded-md bg-amber-950/70 border border-amber-500/40 text-amber-300 font-bold text-xs tracking-wider whitespace-nowrap shrink-0"
+              className="flex items-center gap-2 px-2.5 py-1 rounded-md bg-amber-950/80 border border-amber-400/60 text-amber-300 font-extrabold text-xs tracking-wider whitespace-nowrap shrink-0"
             >
               <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
-              <span>LOW VOL FAKEOUT {formattedGap}</span>
+              <span>{signalState.message || `FAKEOUT SHIELD ${formattedGap}`}</span>
             </div>
           ) : (
             <div
@@ -320,9 +351,8 @@ export const UnifiedHeader = memo(
                 {formattedGap}
               </span>
               <span aria-hidden="true">·</span>
-              <span className="text-[11px] text-slate-400">
+              <span ref={edgeSpanRef} className="text-[10px] text-slate-400 tabular-nums">
                 ±${isGold ? config.gapThreshold.toFixed(1) : config.gapThreshold.toFixed(0)}
-                {!isGold && isFakeoutRisk ? ' · THIN VOL' : ''}
               </span>
             </div>
           )}
@@ -333,13 +363,35 @@ export const UnifiedHeader = memo(
           {/* Latency */}
           <div
             className="hidden lg:flex items-center gap-1 text-[11px] text-slate-400 whitespace-nowrap shrink-0"
-            title="Calibrated Exchange Stream Latency"
+            title="Calibrated Exchange Stream Latency (Web Worker)"
           >
             <Activity className="w-3 h-3 text-cyan-400" />
             <span ref={latencySpanRef} className="font-bold text-[#10B981] tabular-nums">
               {exchangeLatencyMs > 0 ? `${exchangeLatencyMs}ms` : '<15ms'}
             </span>
+            {workerActive && (
+              <span className="text-[9px] font-bold text-cyan-400/80 ml-0.5">WKR</span>
+            )}
           </div>
+
+          {/* Sub-10ms Web Audio Sniper Cues Toggle */}
+          {onToggleAudio && (
+            <button
+              type="button"
+              data-testid="toggle-audio-btn"
+              onClick={onToggleAudio}
+              aria-pressed={audioAlerts}
+              className={`hidden sm:flex px-2 py-1 rounded border text-[10px] font-bold transition-colors items-center gap-1 whitespace-nowrap shrink-0 ${
+                audioAlerts
+                  ? 'bg-emerald-500/20 border-emerald-400/50 text-[#00E599]'
+                  : 'bg-white/5 border-white/10 text-slate-400 hover:text-white hover:bg-white/10'
+              }`}
+              title="Toggle Sub-10ms Audio Sniper Cues (Hotkey: M)"
+            >
+              {audioAlerts ? <Volume2 className="w-3 h-3" /> : <VolumeX className="w-3 h-3" />}
+              <span>{audioAlerts ? 'AUDIO' : 'MUTE'}</span>
+            </button>
+          )}
 
           {/* Instant Stream Reconnect / Resync */}
           <button

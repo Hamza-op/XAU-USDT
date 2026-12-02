@@ -1050,5 +1050,166 @@ test('computePreservedLogicalRange keeps exact user zoom width and pan location 
   );
 });
 
+test('stepTurboCandleClose snaps at 0ms on >=$0.02 move and filters $0.01 micro-jitter', async () => {
+  const { stepTurboCandleClose } = await import('./engine');
+  assert.equal(stepTurboCandleClose(3630.0, 3630.01, 3629.5, 0.02), 3630.0, '1-cent jitter must be held');
+  assert.equal(stepTurboCandleClose(3630.0, 3630.02, 3629.5, 0.02), 3630.02, '2-cent move must snap immediately');
+  assert.equal(stepTurboCandleClose(3630.0, 3630.45, 3629.5, 0.02), 3630.45, 'Breakout must snap at 0ms');
+});
+
+test('TickEfficiencyTracker distinguishes clean directional breakouts from whipsaw chop', async () => {
+  const { TickEfficiencyTracker } = await import('./engine');
+  const tracker = new TickEfficiencyTracker();
+  const t0 = 1700000000000;
+
+  for (let i = 0; i < 10; i++) {
+    tracker.push(t0 + i * 150, 3630.0 + i * 0.25);
+  }
+  const clean = tracker.compute(t0 + 1350, 2000);
+  assert.ok(clean.efficiencyRatio >= 0.85, `Expected ER >= 0.85 on clean impulse, got ${clean.efficiencyRatio}`);
+  assert.equal(clean.reversals, 0);
+
+  tracker.clear();
+  const chopPrices = [3630.0, 3630.8, 3630.1, 3630.9, 3630.0, 3630.7, 3630.1, 3630.3];
+  chopPrices.forEach((p, i) => tracker.push(t0 + i * 200, p));
+  const chop = tracker.compute(t0 + 1400, 2000);
+  assert.ok(chop.efficiencyRatio < 0.35, `Expected ER < 0.35 on whipsaw chop, got ${chop.efficiencyRatio}`);
+  assert.ok(chop.reversals >= 3, `Expected >=3 reversals on chop, got ${chop.reversals}`);
+});
+
+test('OrderFlowImbalanceTracker computes bullish/bearish L1+L5 OFI and spread blowout ratio', async () => {
+  const { OrderFlowImbalanceTracker } = await import('./engine');
+  const ofi = new OrderFlowImbalanceTracker();
+  const t0 = 1700000000000;
+
+  ofi.updateBook(t0, 3630.0, 10, 3630.01, 10, 30, 30);
+  ofi.updateBook(t0 + 100, 3630.05, 25, 3630.06, 4, 65, 12);
+  const bull = ofi.computeOfi(t0 + 150, 1500);
+  assert.ok(bull.ofiScore > 20, `Expected positive OFI on bid step-up, got ${bull.ofiScore}`);
+
+  ofi.updateBook(t0 + 300, 3629.90, 2, 3630.20, 40, 8, 90);
+  const blowout = ofi.computeOfi(t0 + 350, 1500);
+  assert.ok(blowout.spreadRatio > 5, `Expected spreadRatio > 5 on $0.30 blowout, got ${blowout.spreadRatio}`);
+});
+
+test('CrossVenueConsensusTracker normalizes Hyperliquid basis and detects single-venue vs multi-venue moves', async () => {
+  const { CrossVenueConsensusTracker } = await import('./engine');
+  const cons = new CrossVenueConsensusTracker();
+  const t0 = 1700000000000;
+
+  cons.updateBinance(3630.0, 3629.99, 3630.01, t0);
+  cons.updatePeer('bitget', 3629.89, 3629.91, t0);
+  cons.updatePeer('gate', 3629.98, 3630.00, t0);
+  cons.updatePeer('bybit', 3629.94, 3629.96, t0);
+  cons.updatePeer('hyperliquid', 3624.99, 3625.01, t0); // -$5.00 USD/USDT basis
+
+  // Single-venue Binance-only spike (+$0.60) with peers flat
+  cons.updateBinance(3630.6, 3630.59, 3630.61, t0 + 500);
+  const div = cons.getConsensus(t0 + 500, 0.6);
+  assert.equal(div.activePeerCount, 4);
+  assert.equal(div.isSingleVenueDivergence, true, 'Must flag Binance-only spike when 4 peers are flat');
+
+  // Now all peers confirm the +$0.60 move
+  cons.updatePeer('bitget', 3630.49, 3630.51, t0 + 600);
+  cons.updatePeer('gate', 3630.58, 3630.60, t0 + 600);
+  cons.updatePeer('bybit', 3630.54, 3630.56, t0 + 600);
+  cons.updatePeer('hyperliquid', 3625.59, 3625.61, t0 + 600);
+  const confirmed = cons.getConsensus(t0 + 600, 0.6);
+  assert.equal(confirmed.isSingleVenueDivergence, false);
+  assert.ok(confirmed.confirmingLongCount >= 3, `Expected >=3 confirming peers, got ${confirmed.confirmingLongCount}`);
+});
+
+test('TradeRoyaleGhostTracker models 1s+200ms+700ms lag and SignalEvaluator Gold Shield blocks fakeouts', async () => {
+  const { TradeRoyaleGhostTracker } = await import('./engine');
+  const ring = new RingPriceBuffer(128);
+  const ghost = new TradeRoyaleGhostTracker();
+  const t0 = 1700000000000;
+
+  ring.push(t0, 3630.0);
+  ring.push(t0 + 1200, 3630.0);
+  ring.push(t0 + 1500, 3632.5);
+  const g = ghost.update(t0 + 1500, 3632.5, ring, 0);
+  assert.ok(g.edgeUsd >= 2.0, `Expected >=$2.00 TradeRoyale edge during breakout, got ${g.edgeUsd}`);
+
+  const evaluator = new SignalEvaluator();
+  const baseMicro = {
+    efficiencyRatio: 0.28,
+    reversals2s: 4,
+    velocityUsdPerSec: 1.5,
+    ofiScore: 40,
+    spreadUsd: 0.01,
+    spreadRatio: 1.0,
+    atr1m: 1.2,
+    volatilityRegime: 'NORMAL' as const,
+    effectiveThreshold: 2.0,
+    tradeRoyaleGhostPrice: 3630.0,
+    tradeRoyaleEdgeUsd: 2.5,
+    consensus: {
+      activePeerCount: 4,
+      totalPeerCount: 4,
+      confirmingLongCount: 3,
+      confirmingShortCount: 0,
+      fairValuePrice: 3632.4,
+      leadDeltaUsd: -0.1,
+      direction: 'LONG' as const,
+      isSingleVenueDivergence: false,
+      venues: [],
+    },
+    antiFakeoutShield: true,
+    adaptiveAtrThreshold: true,
+  };
+
+  const chopBlocked = evaluator.evaluate(
+    t0 + 1500,
+    3632.5,
+    3630.0,
+    2.0,
+    25000,
+    { net3sDelta: 50000, total3sVolume: 80000, buyAggressionPct: 75, sellAggressionPct: 25, net1sDelta: 25000 },
+    false,
+    baseMicro
+  );
+  assert.equal(chopBlocked.type, 'FAKEOUT');
+  assert.equal(chopBlocked.fakeoutReason, 'WHIPSAW_CHOP');
+
+  const cleanLong = evaluator.evaluate(
+    t0 + 2000,
+    3632.5,
+    3630.0,
+    2.0,
+    25000,
+    { net3sDelta: 50000, total3sVolume: 80000, buyAggressionPct: 75, sellAggressionPct: 25, net1sDelta: 25000 },
+    false,
+    { ...baseMicro, efficiencyRatio: 0.82, reversals2s: 0 }
+  );
+  assert.equal(cleanLong.type, 'LONG');
+  assert.ok((cleanLong.convictionScore ?? 0) >= 75);
+});
+
+test('computePreMoveLead detects L5 OFI + peer lead and ExtremeTickGlitchGuard blocks single-frame phantom spikes', async () => {
+  const { computePreMoveLead, ExtremeTickGlitchGuard } = await import('./engine');
+
+  const bull = computePreMoveLead(68, 0.18, 70, 4);
+  assert.equal(bull.direction, 'LONG');
+  assert.equal(bull.reason, 'L5 OFI + PEER LEAD');
+  assert.ok(bull.strength >= 50);
+
+  const bear = computePreMoveLead(-70, -0.02, 30, 4);
+  assert.equal(bear.direction, 'SHORT');
+  assert.equal(bear.reason, 'L5 BOOK SWEEP');
+
+  const neutral = computePreMoveLead(10, 0.02, 50, 4);
+  assert.equal(neutral.direction, 'NEUTRAL');
+
+  const guard = new ExtremeTickGlitchGuard();
+  const t0 = 1700000000000;
+  // Normal $0.40 Gold move passes at 0ms
+  assert.equal(guard.check(3630.4, 3630.0, t0, true, 50), true);
+  // Single-frame $8.00 phantom spike is blocked
+  assert.equal(guard.check(3638.0, 3630.0, t0 + 50, true, 50), false);
+  // Confirming 2nd tick within 300ms accepts
+  assert.equal(guard.check(3638.2, 3630.0, t0 + 120, true, 70), true);
+});
+
 
 

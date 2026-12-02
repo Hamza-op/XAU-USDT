@@ -232,20 +232,251 @@ export const RightTelemetryPanel: React.FC<RightTelemetryPanelProps> = memo(({
           </span>
         </div>
 
-        {!isGold && (
-          isFakeoutRisk ? (
+        {isFakeoutRisk ? (
             <div className="flex items-center justify-center gap-1.5 px-2 py-1 rounded-md bg-yellow-500/10 border border-yellow-500/30 text-yellow-300 text-[10px] font-bold">
               <ShieldAlert className="w-3 h-3 text-yellow-400 shrink-0" />
-              <span>LOW VOLUME / FAKEOUT RISK</span>
+              <span>{signalState.message.startsWith('FAKEOUT') ? signalState.message : 'LOW VOLUME / FAKEOUT RISK'}</span>
             </div>
           ) : (
             <div className="flex items-center justify-between text-[10px] text-slate-400 pt-0.5">
               <span>VOLUME FILTER:</span>
               <span className="text-emerald-400 font-bold">WHALE CONFIRMED</span>
             </div>
-          )
-        )}
+          )}
       </div>
+
+      {/* MULTI-VENUE GOLD ORACLE & ANTI-FAKEOUT SHIELD (XAU/USDT) */}
+      {isGold && (
+        <>
+          <div
+            data-testid="radar-multi-venue-oracle"
+            className="bg-[#0C1017] border border-cyan-500/25 rounded-xl p-2.5 flex flex-col gap-2 shrink-0"
+          >
+            <div className="flex items-center justify-between text-[10px]">
+              <span className="font-bold text-cyan-300 uppercase tracking-wider flex items-center gap-1.5">
+                <Radio className="w-3 h-3 text-cyan-400" />
+                MULTI-VENUE GOLD ORACLE
+              </span>
+              <span className="tabular-nums font-bold text-slate-300">
+                {telemetry.microstructure?.consensus.activePeerCount ?? 0}/
+                {telemetry.microstructure?.consensus.totalPeerCount ?? 4} PEERS
+              </span>
+            </div>
+
+            <div className="flex flex-col gap-1">
+              {(telemetry.microstructure?.consensus.venues || []).map((v) => (
+                <div
+                  key={v.id}
+                  className="flex items-center justify-between text-[10px] tabular-nums px-1.5 py-1 rounded bg-[#06080D] border border-white/[0.06]"
+                >
+                  <span className="flex items-center gap-1.5 min-w-0">
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                        v.connected && !v.isStale
+                          ? 'bg-[#00E599]'
+                          : v.connected
+                          ? 'bg-amber-400'
+                          : 'bg-rose-500'
+                      }`}
+                    />
+                    <span className="text-slate-200 font-bold truncate">{v.label}</span>
+                  </span>
+                  <span className="flex items-center gap-2 shrink-0">
+                    <span className="text-slate-400 text-[9px]">{v.hz}Hz</span>
+                    <span className="text-white font-bold">
+                      {v.mid > 0 ? `$${v.mid.toFixed(2)}` : '---'}
+                    </span>
+                    <span
+                      className={`text-[9px] font-bold w-11 text-right ${
+                        v.deltaVsBinance > 0.05
+                          ? 'text-emerald-400'
+                          : v.deltaVsBinance < -0.05
+                          ? 'text-rose-400'
+                          : 'text-slate-400'
+                      }`}
+                    >
+                      {v.id === 'binance'
+                        ? 'PRIM'
+                        : v.mid > 0
+                        ? `${v.deltaVsBinance >= 0 ? '+' : '-'}$${Math.abs(v.deltaVsBinance).toFixed(2)}`
+                        : '--'}
+                    </span>
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            {telemetry.microstructure && (
+              <div className="flex items-center justify-between text-[10px] text-slate-400 pt-0.5 border-t border-white/5 tabular-nums">
+                <span>FAIR VALUE LEAD:</span>
+                <strong
+                  className={
+                    telemetry.microstructure.consensus.leadDeltaUsd > 0.05
+                      ? 'text-emerald-400'
+                      : telemetry.microstructure.consensus.leadDeltaUsd < -0.05
+                      ? 'text-rose-400'
+                      : 'text-slate-200'
+                  }
+                >
+                  ${telemetry.microstructure.consensus.fairValuePrice.toFixed(2)} (
+                  {telemetry.microstructure.consensus.leadDeltaUsd >= 0 ? '+' : '-'}$
+                  {Math.abs(telemetry.microstructure.consensus.leadDeltaUsd).toFixed(2)})
+                </strong>
+              </div>
+            )}
+          </div>
+
+          <div
+            data-testid="radar-anti-fakeout-shield"
+            className="bg-[#0C1017] border border-amber-400/25 rounded-xl p-2.5 flex flex-col gap-2 shrink-0"
+          >
+            <div className="flex items-center justify-between text-[10px]">
+              <span className="font-bold text-amber-300 uppercase tracking-wider flex items-center gap-1.5">
+                <ShieldAlert className="w-3.5 h-3.5 text-amber-400" />
+                GOLD ANTI-FAKEOUT SHIELD
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeConfig({ antiFakeoutShield: config.antiFakeoutShield === false })
+                }
+                className={`px-2 py-0.5 rounded text-[9px] font-extrabold transition-colors ${
+                  config.antiFakeoutShield !== false
+                    ? 'bg-[#10B981] text-black'
+                    : 'bg-[#06080D] border border-white/15 text-slate-400'
+                }`}
+              >
+                {config.antiFakeoutShield !== false ? 'SHIELD ON' : 'OFF'}
+              </button>
+            </div>
+
+            {telemetry.microstructure && (
+              <div className="grid grid-cols-2 gap-1.5 text-[10px] tabular-nums">
+                <div className="bg-[#06080D] border border-white/[0.06] rounded p-1.5 flex items-center justify-between">
+                  <span className="text-slate-400">ER (2S):</span>
+                  <strong
+                    className={
+                      telemetry.microstructure.efficiencyRatio >= 0.55
+                        ? 'text-[#00E599]'
+                        : telemetry.microstructure.efficiencyRatio < 0.42
+                        ? 'text-amber-300'
+                        : 'text-slate-200'
+                    }
+                  >
+                    {Math.round(telemetry.microstructure.efficiencyRatio * 100)}%
+                  </strong>
+                </div>
+                <div className="bg-[#06080D] border border-white/[0.06] rounded p-1.5 flex items-center justify-between">
+                  <span className="text-slate-400">L5 OFI:</span>
+                  <strong
+                    className={
+                      telemetry.microstructure.ofiScore > 15
+                        ? 'text-[#00E599]'
+                        : telemetry.microstructure.ofiScore < -15
+                        ? 'text-[#FF2A55]'
+                        : 'text-slate-200'
+                    }
+                  >
+                    {telemetry.microstructure.ofiScore >= 0 ? '+' : ''}
+                    {telemetry.microstructure.ofiScore}
+                  </strong>
+                </div>
+                <div className="bg-[#06080D] border border-white/[0.06] rounded p-1.5 flex items-center justify-between">
+                  <span className="text-slate-400">1M ATR:</span>
+                  <strong className="text-slate-100">
+                    ${telemetry.microstructure.atr1m.toFixed(2)} ({telemetry.microstructure.volatilityRegime})
+                  </strong>
+                </div>
+                <div className="bg-[#06080D] border border-white/[0.06] rounded p-1.5 flex items-center justify-between">
+                  <span className="text-slate-400">GATE:</span>
+                  <strong className="text-cyan-300">
+                    ±${telemetry.microstructure.effectiveThreshold.toFixed(2)}
+                  </strong>
+                </div>
+                {telemetry.microstructure.preMoveLead && (
+                  <div className="col-span-2 bg-[#06080D] border border-white/[0.06] rounded p-1.5 flex items-center justify-between">
+                    <span className="text-slate-400">PRE-MOVE VECTOR:</span>
+                    <strong
+                      className={
+                        telemetry.microstructure.preMoveLead.direction === 'LONG'
+                          ? 'text-[#00E599]'
+                          : telemetry.microstructure.preMoveLead.direction === 'SHORT'
+                          ? 'text-[#FF2A55]'
+                          : 'text-slate-300'
+                      }
+                    >
+                      {telemetry.microstructure.preMoveLead.direction === 'NEUTRAL'
+                        ? 'BALANCED'
+                        : `LEAD ${telemetry.microstructure.preMoveLead.direction === 'LONG' ? '▲' : '▼'} ${telemetry.microstructure.preMoveLead.strength}% · ${telemetry.microstructure.preMoveLead.reason}`}
+                    </strong>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-1.5 text-[9px] font-bold">
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeConfig({
+                    renderMode: config.renderMode === 'smooth' ? 'turbo' : 'smooth',
+                  })
+                }
+                className={`py-1 px-2 rounded border transition-colors ${
+                  config.renderMode !== 'smooth'
+                    ? 'bg-emerald-500/20 border-emerald-400/50 text-[#00E599]'
+                    : 'bg-[#06080D] border-white/10 text-slate-400'
+                }`}
+              >
+                {config.renderMode !== 'smooth' ? 'RENDER: TURBO 0ms' : 'RENDER: SMOOTH'}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeConfig({
+                    adaptiveAtrThreshold: config.adaptiveAtrThreshold === false,
+                  })
+                }
+                className={`py-1 px-2 rounded border transition-colors ${
+                  config.adaptiveAtrThreshold !== false
+                    ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-300'
+                    : 'bg-[#06080D] border-white/10 text-slate-400'
+                }`}
+              >
+                {config.adaptiveAtrThreshold !== false ? 'ADAPTIVE ATR: ON' : 'ADAPTIVE ATR: OFF'}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeConfig({
+                    showTradeRoyaleGhost: config.showTradeRoyaleGhost === false,
+                  })
+                }
+                className={`py-1 px-2 rounded border transition-colors ${
+                  config.showTradeRoyaleGhost !== false
+                    ? 'bg-amber-500/20 border-amber-400/50 text-amber-300'
+                    : 'bg-[#06080D] border-white/10 text-slate-400'
+                }`}
+              >
+                {config.showTradeRoyaleGhost !== false ? 'TR GHOST: ON' : 'TR GHOST: OFF'}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeConfig({ audioAlerts: !(config.audioAlerts === true) })
+                }
+                className={`py-1 px-2 rounded border transition-colors ${
+                  config.audioAlerts
+                    ? 'bg-emerald-500/20 border-emerald-400/50 text-[#00E599]'
+                    : 'bg-[#06080D] border-white/10 text-slate-400'
+                }`}
+              >
+                {config.audioAlerts ? 'AUDIO CUES: ON' : 'AUDIO CUES: OFF'}
+              </button>
+            </div>
+          </div>
+        </>
+      )}
 
       {/* LIQUIDITY HEATMAP & SWEEP SNIPER ENTRY MATRIX (GOLD XAU/USD ONLY) */}
       {showLiqControls && (
