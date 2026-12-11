@@ -29,8 +29,8 @@ export const DEFAULT_TERMINAL_CONFIG: TerminalConfig = {
   activeFeed: 'spot',
   showLiquidity: false,
   liquidityTfFilter: 'ALL',
-  renderMode: 'stable',
-  renderModeVersion: 2,
+  renderMode: 'turbo',
+  renderModeVersion: 3,
   antiFakeoutShield: true,
   adaptiveAtrThreshold: true,
   showTradeRoyaleGhost: true,
@@ -141,12 +141,12 @@ export function loadPersistedSession(
         ? rawCfg.liquidityTfFilter
         : 'ALL';
     const renderMode: RenderMode =
-      rawCfg.renderModeVersion !== 2
-        ? 'stable'
-        : rawCfg.renderMode === 'smooth' || rawCfg.renderMode === 'turbo'
+      rawCfg.renderModeVersion !== 3
+        ? 'turbo'
+        : rawCfg.renderMode === 'stable' || rawCfg.renderMode === 'smooth'
         ? rawCfg.renderMode
-        : 'stable';
-    const renderModeVersion = 2;
+        : 'turbo';
+    const renderModeVersion = 3;
     const antiFakeoutShield = rawCfg.antiFakeoutShield !== false;
     const adaptiveAtrThreshold = rawCfg.adaptiveAtrThreshold !== false;
     const showTradeRoyaleGhost = rawCfg.showTradeRoyaleGhost !== false;
@@ -722,6 +722,24 @@ export function computeOrderBookLeadPrice(
       leadPrice = microCents;
       isSellSweep = true;
       sweptQty = Math.round(Math.max(0.12, Math.min(6, safeAskQty * 0.12)) * 1000) / 1000;
+    } else {
+      // 3. Directional One-Sided Book Shift with L1+L5 Pressure Confirmation
+      const oneSideUp =
+        (bidPrice > prevBidPrice && askPrice >= prevAskPrice) ||
+        (askPrice > prevAskPrice && bidPrice >= prevBidPrice);
+      const oneSideDown =
+        (askPrice < prevAskPrice && bidPrice <= prevBidPrice) ||
+        (bidPrice < prevBidPrice && askPrice <= prevBidPrice);
+
+      if (oneSideUp && pressure >= 0.25 && microCents > lastKnownPrice) {
+        leadPrice = microCents;
+        isSellSweep = false;
+        sweptQty = Math.round(Math.max(0.1, Math.min(5, safeBidQty * 0.1)) * 1000) / 1000;
+      } else if (oneSideDown && pressure <= -0.25 && microCents < lastKnownPrice) {
+        leadPrice = microCents;
+        isSellSweep = true;
+        sweptQty = Math.round(Math.max(0.1, Math.min(5, safeAskQty * 0.1)) * 1000) / 1000;
+      }
     }
   }
 

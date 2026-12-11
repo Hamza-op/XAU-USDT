@@ -291,8 +291,9 @@ export default function App() {
     };
   }, [persistCurrentSession, syncRecentBackfill]);
 
-  // Lightweight real FPS sampler (zero React state allocations)
+  // Lightweight real FPS sampler (zero React state allocations; only runs when Radar drawer is open)
   useEffect(() => {
+    if (!isDrawerOpen) return;
     if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') return;
     let frameCount = 0;
     let windowStart = performance.now();
@@ -309,7 +310,7 @@ export default function App() {
     };
     rafId = window.requestAnimationFrame(sample);
     return () => window.cancelAnimationFrame(rafId);
-  }, []);
+  }, [isDrawerOpen]);
 
   const syncGoldHtfCandles = (anchorPrice: number = 4131.5) => {
     fetchMultiTimeframeGoldCandles(anchorPrice).then((mtf) => {
@@ -564,8 +565,8 @@ export default function App() {
         configRef.current = merged;
         setConfig(merged);
       } else if (e.key === 't' || e.key === 'T') {
-        const cur = configRef.current.renderMode || 'stable';
-        const nextMode = cur === 'stable' ? 'smooth' : cur === 'smooth' ? 'turbo' : 'stable';
+        const cur = configRef.current.renderMode || 'turbo';
+        const nextMode = cur === 'turbo' ? 'stable' : cur === 'stable' ? 'smooth' : 'turbo';
         const merged = { ...configRef.current, renderMode: nextMode as 'stable' | 'smooth' | 'turbo' };
         configRef.current = merged;
         setConfig(merged);
@@ -647,6 +648,14 @@ export default function App() {
     audioSniperRef.current.setEnabled(config.audioAlerts === true);
   }, [config.audioAlerts]);
 
+  const atrCacheRef = useRef<{ len: number; time: number; high: number; low: number; atr1m: number }>({
+    len: 0,
+    time: 0,
+    high: 0,
+    low: 0,
+    atr1m: 0.9,
+  });
+
   const computeMicrostructure = useCallback((nowMs: number, price: number): GoldMicrostructureState => {
     const localNow = Date.now();
     const cfg = configRef.current;
@@ -668,17 +677,33 @@ export default function App() {
     );
 
     const candles = candleManagerRef.current.getCandles();
-    let atrSum = 0;
-    let atrCount = 0;
-    const start = Math.max(0, candles.length - 14);
-    for (let i = start; i < candles.length; i++) {
-      const c = candles[i];
-      const prevClose = i > 0 ? candles[i - 1].close : c.open;
-      const tr = Math.max(c.high - c.low, Math.abs(c.high - prevClose), Math.abs(c.low - prevClose));
-      atrSum += tr;
-      atrCount++;
+    const lastCandle = candles.length > 0 ? candles[candles.length - 1] : null;
+    const atrCache = atrCacheRef.current;
+    let atr1m = atrCache.atr1m;
+    if (
+      lastCandle &&
+      (candles.length !== atrCache.len ||
+        lastCandle.time !== atrCache.time ||
+        lastCandle.high !== atrCache.high ||
+        lastCandle.low !== atrCache.low)
+    ) {
+      let atrSum = 0;
+      let atrCount = 0;
+      const start = Math.max(0, candles.length - 14);
+      for (let i = start; i < candles.length; i++) {
+        const c = candles[i];
+        const prevClose = i > 0 ? candles[i - 1].close : c.open;
+        const tr = Math.max(c.high - c.low, Math.abs(c.high - prevClose), Math.abs(c.low - prevClose));
+        atrSum += tr;
+        atrCount++;
+      }
+      atr1m = atrCount > 0 ? Number((atrSum / atrCount).toFixed(2)) : 0.9;
+      atrCache.len = candles.length;
+      atrCache.time = lastCandle.time;
+      atrCache.high = lastCandle.high;
+      atrCache.low = lastCandle.low;
+      atrCache.atr1m = atr1m;
     }
-    const atr1m = atrCount > 0 ? Number((atrSum / atrCount).toFixed(2)) : 0.9;
     const volatilityRegime: GoldMicrostructureState['volatilityRegime'] =
       atr1m >= 3.2 ? 'EXTREME' : atr1m >= 2.0 ? 'HIGH' : atr1m >= 0.8 ? 'NORMAL' : 'CALM';
     const effectiveThreshold = cfg.adaptiveAtrThreshold !== false
@@ -752,7 +777,7 @@ export default function App() {
               price,
               isBookLead ? 0 : qty
             );
-            if (isGoldSymbol(activeSymbol)) {
+            if (hasLiquidityOverlay(activeSymbol)) {
               liquidityTrackerRef.current.updateHtfWithLiveTick(timeMs, price, isBookLead ? 0 : qty);
             }
             if (gapMissedMinutes > 0) {
@@ -780,7 +805,12 @@ export default function App() {
 
             // 0ms Event-Driven Signal Evaluation Fast-Path
             const isNeutral = lastSignalTypeRef.current === 'NEUTRAL';
-            if (!isNeutral || Math.abs(instantGap) >= configRef.current.gapThreshold * 0.85 || localNow - lastZeroMsEvalRef.current >= 16) {
+            const evalElapsed = localNow - lastZeroMsEvalRef.current;
+            const shouldEval = isNeutral
+              ? (Math.abs(instantGap) >= configRef.current.gapThreshold * 0.85 && evalElapsed >= 4) ||
+                evalElapsed >= 16
+              : evalElapsed >= 25;
+            if (shouldEval) {
               lastZeroMsEvalRef.current = localNow;
               const isGold = isGoldSymbol(activeSymbol);
               const micro = isGold ? computeMicrostructure(timeMs, price) : undefined;
@@ -956,17 +986,14 @@ export default function App() {
         }
       }
 
-      // Continuous gap guard: if any minute hole is detected (or every 45s while visible),
+      // Continuous gap guard: if any minute hole is detected,
       // silently reconcile with authoritative Binance 1m klines so zero candles are ever missed
       const checkNowMs = Date.now();
       const currentCandlesForCheck = candleManagerRef.current.getCandles();
       if (
         currentCandlesForCheck.length > 0 &&
-        ((hasCandleTimelineGap(currentCandlesForCheck, exchangeNow) &&
-          checkNowMs - lastReconcileMs > 4000) ||
-          (typeof document !== 'undefined' &&
-            !document.hidden &&
-            checkNowMs - lastReconcileMs > 45000))
+        hasCandleTimelineGap(currentCandlesForCheck, exchangeNow) &&
+        checkNowMs - lastReconcileMs > 4000
       ) {
         lastReconcileMs = checkNowMs;
         syncRecentBackfill(configRef.current.symbol, false);
@@ -1156,11 +1183,11 @@ export default function App() {
             symbol={config.symbol}
             candles={candleManagerRef.current.getCandles()}
             lagSeconds={config.lagSeconds}
-            renderMode={config.renderMode || 'stable'}
+            renderMode={config.renderMode || 'turbo'}
             showTradeRoyaleGhost={config.showTradeRoyaleGhost !== false}
             onToggleRenderMode={() => {
-              const cur = configRef.current.renderMode || 'stable';
-              const nextMode = cur === 'stable' ? 'smooth' : cur === 'smooth' ? 'turbo' : 'stable';
+              const cur = configRef.current.renderMode || 'turbo';
+              const nextMode = cur === 'turbo' ? 'stable' : cur === 'stable' ? 'smooth' : 'turbo';
               handleConfigChange({ renderMode: nextMode });
             }}
             onToggleGhostLine={() =>

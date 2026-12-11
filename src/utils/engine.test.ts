@@ -910,6 +910,44 @@ test('computeOrderBookLeadPrice eliminates spread freeze while clamping strictly
     'Tight spread lead must remain strictly bounded inside [bidPrice, askPrice]'
   );
   assert.equal(tightSpreadShift.isSellSweep, false);
+
+  // 6. Directional one-sided bid step-up with strong L1+L5 bid pressure leads at 0ms
+  const oneSidedBidUp = computeOrderBookLeadPrice(
+    3603.84,
+    24,
+    3603.90,
+    2,
+    3603.85,
+    3603.80,
+    3603.90,
+    60,
+    6
+  );
+  assert.ok(oneSidedBidUp.leadPrice > 3603.85, 'One-sided bid step-up with strong bid pressure must lead at 0ms');
+  assert.ok(
+    oneSidedBidUp.leadPrice >= 3603.84 && oneSidedBidUp.leadPrice <= 3603.90,
+    'One-sided bid lead must remain strictly clamped inside [bidPrice, askPrice]'
+  );
+  assert.equal(oneSidedBidUp.isSellSweep, false);
+
+  // 7. Directional one-sided ask step-down with strong L1+L5 ask pressure leads at 0ms
+  const oneSidedAskDown = computeOrderBookLeadPrice(
+    3603.80,
+    2,
+    3603.86,
+    24,
+    3603.85,
+    3603.80,
+    3603.90,
+    6,
+    60
+  );
+  assert.ok(oneSidedAskDown.leadPrice > 0 && oneSidedAskDown.leadPrice < 3603.85, 'One-sided ask step-down with strong ask pressure must lead at 0ms');
+  assert.ok(
+    oneSidedAskDown.leadPrice >= 3603.80 && oneSidedAskDown.leadPrice <= 3603.86,
+    'One-sided ask lead must remain strictly clamped inside [bidPrice, askPrice]'
+  );
+  assert.equal(oneSidedAskDown.isSellSweep, true);
 });
 
 test('stepAdaptiveSmoothClose snaps fast on breakouts while damping micro-chatter cleanly with zero overshoot', async () => {
@@ -1233,14 +1271,23 @@ test('RollingMedian3 eliminates single-tick spike teleports and stepStableLeadCl
   }
   assert.ok(cur > 3631.3, `Expected fast settle >3631.3, got ${cur}`);
 
-  // Legacy saved renderMode: 'turbo' without renderModeVersion: 2 upgrades to 'stable'
+  // Legacy saved renderMode: 'stable' without renderModeVersion: 3 upgrades to 'turbo'
   const legacySession = JSON.stringify({
     updatedAt: Date.now(),
-    config: { symbol: 'XAUUSDT', lagSeconds: 0, gapThreshold: 2.0, min3sVolume: 25000, activeFeed: 'spot', renderMode: 'turbo' },
+    config: { symbol: 'XAUUSDT', lagSeconds: 0, gapThreshold: 2.0, min3sVolume: 25000, activeFeed: 'spot', renderMode: 'stable', renderModeVersion: 2 },
   });
   const migrated = loadPersistedSession({ getItem: (k: string) => (k === SESSION_STORAGE_KEY ? legacySession : null) });
-  assert.equal(migrated?.config.renderMode, 'stable');
-  assert.equal(migrated?.config.renderModeVersion, 2);
+  assert.equal(migrated?.config.renderMode, 'turbo');
+  assert.equal(migrated?.config.renderModeVersion, 3);
+
+  // Explicit renderModeVersion: 3 with 'stable' is preserved
+  const explicitV3 = JSON.stringify({
+    updatedAt: Date.now(),
+    config: { symbol: 'XAUUSDT', lagSeconds: 0, gapThreshold: 2.0, min3sVolume: 25000, activeFeed: 'spot', renderMode: 'stable', renderModeVersion: 3 },
+  });
+  const preserved = loadPersistedSession({ getItem: (k: string) => (k === SESSION_STORAGE_KEY ? explicitV3 : null) });
+  assert.equal(preserved?.config.renderMode, 'stable');
+  assert.equal(preserved?.config.renderModeVersion, 3);
 });
 
 

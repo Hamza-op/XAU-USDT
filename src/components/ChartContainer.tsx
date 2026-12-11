@@ -92,7 +92,7 @@ export const ChartContainer = memo(
         symbol,
         candles: initialCandles,
         lagSeconds,
-        renderMode = 'stable',
+        renderMode = 'turbo',
         showTradeRoyaleGhost = true,
         onToggleRenderMode,
         onToggleGhostLine,
@@ -1422,16 +1422,20 @@ export const ChartContainer = memo(
           zOrder: () => 'top',
           renderer: () => syncRenderer,
         };
-        const syncPrimitive: ISeriesPrimitive<Time> = {
-          attached: (param: SeriesAttachedParameter<Time>) => {
-            primitiveRequestUpdateRef.current = param.requestUpdate;
-          },
-          detached: () => {
-            primitiveRequestUpdateRef.current = null;
-          },
-          paneViews: () => [syncPaneView],
-        };
-        candlestickSeries.attachPrimitive(syncPrimitive);
+        const syncPrimitive: ISeriesPrimitive<Time> | null = hasLiquidityOverlay(symbolRef.current)
+          ? {
+              attached: (param: SeriesAttachedParameter<Time>) => {
+                primitiveRequestUpdateRef.current = param.requestUpdate;
+              },
+              detached: () => {
+                primitiveRequestUpdateRef.current = null;
+              },
+              paneViews: () => [syncPaneView],
+            }
+          : null;
+        if (syncPrimitive) {
+          candlestickSeries.attachPrimitive(syncPrimitive);
+        }
 
         chartRef.current = chart;
         seriesRef.current = candlestickSeries;
@@ -1747,21 +1751,23 @@ export const ChartContainer = memo(
           }
 
           // TURBO 0ms Single-Frame Direct Commit: bypass extra rAF wrapper so Lightweight Charts
-          // paints on the very next vsync (-16.7ms latency) with 120Hz cap (8ms).
+          // paints on the very next vsync (-16.7ms latency) with 240Hz cap (4ms).
           const nowPerf = performance.now();
+          const isNewBar = c.time !== lastRenderedTimeRef.current;
           if (
             renderModeRef.current === 'turbo' &&
-            c.time === lastRenderedTimeRef.current &&
-            nowPerf - lastDirectTurboCommitMsRef.current >= 8
+            (isNewBar || nowPerf - lastDirectTurboCommitMsRef.current >= 4)
           ) {
             const isGold = isGoldSymbol(symbolRef.current);
             const bodyOnly = noWicksRef.current;
-            const snappedClose = stepTurboCandleClose(
-              lastRenderedCloseRef.current,
-              c.close,
-              c.open,
-              isGold ? 0.02 : 0.5
-            );
+            const snappedClose = isNewBar
+              ? c.close
+              : stepTurboCandleClose(
+                  lastRenderedCloseRef.current,
+                  c.close,
+                  c.open,
+                  isGold ? 0.01 : 0.25
+                );
             const displayHigh = bodyOnly
               ? Math.max(c.open, snappedClose)
               : Math.max(c.high, c.open, snappedClose);
@@ -1770,11 +1776,17 @@ export const ChartContainer = memo(
               : Math.min(c.low, c.open, snappedClose);
 
             if (
+              isNewBar ||
               snappedClose !== lastRenderedCloseRef.current ||
               displayHigh !== lastRenderedHighRef.current ||
               displayLow !== lastRenderedLowRef.current
             ) {
+              if (smoothRafIdRef.current !== null && typeof window !== 'undefined') {
+                window.cancelAnimationFrame(smoothRafIdRef.current);
+                smoothRafIdRef.current = null;
+              }
               lastDirectTurboCommitMsRef.current = nowPerf;
+              lastRenderedTimeRef.current = c.time;
               lastRenderedCloseRef.current = snappedClose;
               lastRenderedHighRef.current = displayHigh;
               lastRenderedLowRef.current = displayLow;
@@ -1783,7 +1795,7 @@ export const ChartContainer = memo(
                 c.open,
                 snappedClose,
                 smoothLastBullRef.current,
-                isGold ? 0.06 : 1.5
+                0
               );
               smoothLastBullRef.current = isBull;
               const fillColor = isBull ? '#00E599' : '#FF2A55';
@@ -1800,6 +1812,15 @@ export const ChartContainer = memo(
 
               try {
                 seriesRef.current.update(mutableCandleUpdate);
+                if (volumeSeriesRef.current && (isNewBar || nowPerf - lastVolumeSyncMsRef.current >= 250)) {
+                  lastVolumeSyncMsRef.current = nowPerf;
+                  mutableVolumeUpdate.time = c.time as Time;
+                  mutableVolumeUpdate.value = c.volume;
+                  mutableVolumeUpdate.color = isBull
+                    ? 'rgba(0, 229, 153, 0.22)'
+                    : 'rgba(255, 42, 85, 0.22)';
+                  volumeSeriesRef.current.update(mutableVolumeUpdate);
+                }
                 if (!isInspectingCrosshairRef.current && nowPerf - lastOhlcDomUpdateMsRef.current >= 33) {
                   lastOhlcDomUpdateMsRef.current = nowPerf;
                   updateOhlcHudDom(c);
@@ -1866,9 +1887,11 @@ export const ChartContainer = memo(
             window.cancelAnimationFrame(smoothRafIdRef.current);
             smoothRafIdRef.current = null;
           }
-          try {
-            candlestickSeries.detachPrimitive(syncPrimitive);
-          } catch {}
+          if (syncPrimitive) {
+            try {
+              candlestickSeries.detachPrimitive(syncPrimitive);
+            } catch {}
+          }
           primitiveRequestUpdateRef.current = null;
           flushCandleDirectRef.current = null;
           drawLiquidityCanvasRef.current = null;

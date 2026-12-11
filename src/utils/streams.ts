@@ -595,12 +595,12 @@ const STREAM_ENDPOINT_CONFIG: Record<
     // 2: raw @trade, + futuresWs combined race. Captures moves 1.0s-2.5s ahead of TradeRoyale.
     spotPool: [
       'wss://fstream.binance.com/ws/xauusdt@bookTicker',
-      'wss://fstream.binance.com/ws/xauusdt@bookTicker',
+      'wss://fstream.binance.com:9443/ws/xauusdt@bookTicker',
       'wss://fstream.binance.com/ws/xauusdt@depth5@0ms',
       'wss://fstream.binance.com/ws/xauusdt@trade',
     ],
     futuresWs:
-      'wss://fstream.binance.com/stream?streams=xauusdt@trade/xauusdt@bookTicker/xauusdt@depth5@0ms',
+      'wss://fstream.binance.com:9443/stream?streams=xauusdt@trade/xauusdt@bookTicker/xauusdt@depth5@0ms',
     restBookTickerUrls: [
       'https://fapi.binance.com/fapi/v1/ticker/bookTicker?symbol=XAUUSDT',
     ],
@@ -1653,6 +1653,7 @@ export class GoldPeerStreamManager {
   private isDestroyed: boolean = false;
   private active: boolean = false;
   private bybitBook = { bid: 0, ask: 0 };
+  private lastQuotedBbo: Partial<Record<PeerVenueId, { bid: number; ask: number }>> = {};
 
   constructor(
     onQuote: (id: PeerVenueId, bid: number, ask: number, timeMs: number) => void,
@@ -1713,6 +1714,7 @@ export class GoldPeerStreamManager {
   public stop(): void {
     this.active = false;
     this.isDestroyed = true;
+    this.lastQuotedBbo = {};
     if (this.watchdogTimer) {
       clearInterval(this.watchdogTimer);
       this.watchdogTimer = null;
@@ -1747,6 +1749,13 @@ export class GoldPeerStreamManager {
     const delay = this.backoffMs[id];
     this.backoffMs[id] = Math.min(5000, Math.round(delay * 1.5));
     this.reconnectTimers[id] = setTimeout(() => connectFn.call(this), delay);
+  }
+
+  private emitQuoteIfChanged(id: PeerVenueId, bid: number, ask: number, timeMs: number): void {
+    const prev = this.lastQuotedBbo[id];
+    if (prev && prev.bid === bid && prev.ask === ask) return;
+    this.lastQuotedBbo[id] = { bid, ask };
+    this.onQuote(id, bid, ask, timeMs);
   }
 
   private clearPing(id: PeerVenueId): void {
@@ -1786,7 +1795,7 @@ export class GoldPeerStreamManager {
             const ask = parseFloat(x.asks[0][0]);
             if (isValidBboSpread(bid, ask)) {
               this.lastMsgMs.bitget = Date.now();
-              this.onQuote('bitget', bid, ask, this.lastMsgMs.bitget);
+              this.emitQuoteIfChanged('bitget', bid, ask, this.lastMsgMs.bitget);
             }
           }
         } catch {}
@@ -1840,7 +1849,7 @@ export class GoldPeerStreamManager {
             const ask = parseFloat(d.result.a);
             if (isValidBboSpread(bid, ask)) {
               this.lastMsgMs.gate = Date.now();
-              this.onQuote('gate', bid, ask, this.lastMsgMs.gate);
+              this.emitQuoteIfChanged('gate', bid, ask, this.lastMsgMs.gate);
             }
           }
         } catch {}
@@ -1887,7 +1896,7 @@ export class GoldPeerStreamManager {
             }
             if (isValidBboSpread(this.bybitBook.bid, this.bybitBook.ask)) {
               this.lastMsgMs.bybit = Date.now();
-              this.onQuote('bybit', this.bybitBook.bid, this.bybitBook.ask, this.lastMsgMs.bybit);
+              this.emitQuoteIfChanged('bybit', this.bybitBook.bid, this.bybitBook.ask, this.lastMsgMs.bybit);
             }
           }
         } catch {}
@@ -1932,7 +1941,7 @@ export class GoldPeerStreamManager {
             const ask = parseFloat(d.data.bbo[1].px);
             if (isValidBboSpread(bid, ask)) {
               this.lastMsgMs.hyperliquid = Date.now();
-              this.onQuote('hyperliquid', bid, ask, this.lastMsgMs.hyperliquid);
+              this.emitQuoteIfChanged('hyperliquid', bid, ask, this.lastMsgMs.hyperliquid);
             }
           }
         } catch {}

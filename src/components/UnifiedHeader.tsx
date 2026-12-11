@@ -86,7 +86,10 @@ export const UnifiedHeader = memo(
       const liveFastPriceRef = useRef<number>(currentPrice);
       const liveFastGapRef = useRef<number>(signalState.unpricedGap);
       const liveFastLatencyRef = useRef<number>(exchangeLatencyMs);
-      const lastPriceDomMsRef = useRef<number>(0);
+      const lastPriceStrRef = useRef<string>('');
+      const lastGapStrRef = useRef<string>('');
+      const lastGapSignRef = useRef<number>(99);
+      const lastLatencyRef = useRef<number>(-1);
       const lastClosingUiRef = useRef<boolean>(false);
 
       if (currentPrice > 0 && liveFastPriceRef.current === 0) {
@@ -97,28 +100,35 @@ export const UnifiedHeader = memo(
       useImperativeHandle(ref, () => ({
         updateInstantReadout: (price: number, gap: number, latencyMs: number) => {
           if (price > 0) {
-            const prevPrice = liveFastPriceRef.current;
             liveFastPriceRef.current = price;
-            const nowMs = Date.now();
-            if (
-              priceSpanRef.current &&
-              (Math.abs(price - prevPrice) >= 0.25 || nowMs - lastPriceDomMsRef.current >= 33)
-            ) {
-              lastPriceDomMsRef.current = nowMs;
-              priceSpanRef.current.textContent = formatFastUsdPrice(price);
+            if (priceSpanRef.current) {
+              const formatted = formatFastUsdPrice(price);
+              if (formatted !== lastPriceStrRef.current) {
+                lastPriceStrRef.current = formatted;
+                priceSpanRef.current.textContent = formatted;
+              }
             }
           }
           liveFastGapRef.current = gap;
           if (gapSpanRef.current) {
             const sign = gap >= 0 ? '+' : '-';
-            gapSpanRef.current.textContent = `${sign}$${Math.abs(gap).toFixed(2)}`;
-            gapSpanRef.current.className = `font-bold tabular-nums ${
-              gap > 0 ? 'text-emerald-400' : gap < 0 ? 'text-rose-400' : 'text-slate-300'
-            }`;
+            const gapStr = `${sign}$${Math.abs(gap).toFixed(2)}`;
+            if (gapStr !== lastGapStrRef.current) {
+              lastGapStrRef.current = gapStr;
+              gapSpanRef.current.textContent = gapStr;
+            }
+            const signState = gap > 0 ? 1 : gap < 0 ? -1 : 0;
+            if (signState !== lastGapSignRef.current) {
+              lastGapSignRef.current = signState;
+              gapSpanRef.current.className = `font-bold tabular-nums ${
+                signState > 0 ? 'text-emerald-400' : signState < 0 ? 'text-rose-400' : 'text-slate-300'
+              }`;
+            }
           }
           if (latencyMs > 0) {
             liveFastLatencyRef.current = latencyMs;
-            if (latencySpanRef.current) {
+            if (latencySpanRef.current && latencyMs !== lastLatencyRef.current) {
+              lastLatencyRef.current = latencyMs;
               latencySpanRef.current.textContent = `${latencyMs}ms`;
             }
           }

@@ -204,8 +204,8 @@ export interface TerminalConfig {
   activeFeed: 'spot' | 'futures';
   showLiquidity?: boolean; // default true
   liquidityTfFilter?: 'ALL' | LiquidityTimeframe; // default 'ALL'
-  renderMode?: RenderMode; // default 'stable'
-  renderModeVersion?: number; // 2 = 'stable' default migration
+  renderMode?: RenderMode; // default 'turbo' (0ms direct)
+  renderModeVersion?: number; // 3 = 'turbo' (0ms direct default)
   antiFakeoutShield?: boolean; // default true
   adaptiveAtrThreshold?: boolean; // default true
   showTradeRoyaleGhost?: boolean; // default true
