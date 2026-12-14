@@ -93,6 +93,8 @@ function roundMilli(val: number): number {
 export class ClockCalibrator {
   private clockSkewMs: number = 0;
   private minObservedDeltaMs: number = Infinity;
+  private lastRelaxLocalMs: number = 0;
+  private lastTickCalibratedMs: number = 0;
   private lastPingRttMs: number = 9;
   private isCalibrated: boolean = false;
   private intervalId: ReturnType<typeof setInterval> | null = null;
@@ -120,7 +122,7 @@ export class ClockCalibrator {
       // Exclude cold TLS handshake overhead from one-way WebSocket frame estimate
       const wsTransportFloor = Math.min(14, Math.max(5, Math.round(fastest.rtt * 0.12)));
       this.lastPingRttMs = wsTransportFloor;
-      if (!this.isCalibrated) {
+      if (!this.isCalibrated || Date.now() - this.lastTickCalibratedMs > 10000) {
         this.clockSkewMs = Date.now() - (fastest.serverTime + wsTransportFloor);
         this.isCalibrated = true;
       }
@@ -150,6 +152,7 @@ export class ClockCalibrator {
     if (!exchangeTimeMs || exchangeTimeMs <= 0) return this.lastPingRttMs;
 
     const localNow = Date.now();
+    this.lastTickCalibratedMs = localNow;
     const rawDelta = localNow - exchangeTimeMs;
 
     // Track rolling minimum one-way packet delta (NTP/PTP clock offset estimator)
@@ -159,9 +162,11 @@ export class ClockCalibrator {
       !Number.isFinite(this.minObservedDeltaMs)
     ) {
       this.minObservedDeltaMs = rawDelta;
-    } else {
-      // Slowly relax minObservedDeltaMs (0.5ms per tick) to adapt to any clock drift
+      this.lastRelaxLocalMs = localNow;
+    } else if (localNow - this.lastRelaxLocalMs >= 500) {
+      // Time-gated relaxation (1ms/sec max) so 100Hz+ ticks never artificially drift clockSkewMs
       this.minObservedDeltaMs += 0.5;
+      this.lastRelaxLocalMs = localNow;
     }
 
     this.clockSkewMs = this.minObservedDeltaMs - this.lastPingRttMs;
@@ -590,17 +595,18 @@ const STREAM_ENDPOINT_CONFIG: Record<
     minFloorPrice: 70000.0,
   },
   XAUUSDT: {
-    // 4-way redundant raw Binance USD-M Futures Matching Engine sockets for Main Gold (XAU/USDT):
-    // 0: raw bookTicker (~65-128Hz L1 BBO), 1: raw depth5@0ms (5-level L2 pressure),
-    // 2: raw @trade, + futuresWs combined race. Captures moves 1.0s-2.5s ahead of TradeRoyale.
+    // 5-way redundant port-443 Binance USD-M Futures Matching Engine sockets for Main Gold (XAU/USDT):
+    // Races /ws, /public/ws, /public/stream, and /stream routes head-to-head (port 9443 is unreachable on fstream).
+    // 0: raw bookTicker (/ws), 1: raw bookTicker (/public/ws), 2: bookTicker+depth5@0ms (/public/stream),
+    // 3: raw @trade (/ws), + futuresWs combined race (/stream).
     spotPool: [
       'wss://fstream.binance.com/ws/xauusdt@bookTicker',
-      'wss://fstream.binance.com:9443/ws/xauusdt@bookTicker',
-      'wss://fstream.binance.com/ws/xauusdt@depth5@0ms',
+      'wss://fstream.binance.com/public/ws/xauusdt@bookTicker',
+      'wss://fstream.binance.com/public/stream?streams=xauusdt@bookTicker/xauusdt@depth5@0ms',
       'wss://fstream.binance.com/ws/xauusdt@trade',
     ],
     futuresWs:
-      'wss://fstream.binance.com:9443/stream?streams=xauusdt@trade/xauusdt@bookTicker/xauusdt@depth5@0ms',
+      'wss://fstream.binance.com/stream?streams=xauusdt@trade/xauusdt@bookTicker/xauusdt@depth5@0ms',
     restBookTickerUrls: [
       'https://fapi.binance.com/fapi/v1/ticker/bookTicker?symbol=XAUUSDT',
     ],
@@ -806,17 +812,59 @@ export class MarketStreamManager {
     if (this.isDestroyed || this.manualSimulationOverride) return;
     const now = Date.now();
     const activeSpotCount = isGoldSymbol(this.symbol) ? 4 : 2;
-    let anyClosed = !this.futuresWs || this.futuresWs.readyState !== WebSocket.OPEN;
+    const pool = this.activeEndpoints.spotPool;
+
+    // Only tear down everything if ALL streams have gone completely silent (>2500ms)
+    if (now - this.lastLivePriceTickLocalMs > 2500) {
+      this.reconnectNow();
+      return;
+    }
+
+    // Surgically heal only closed, closing, or stalled sockets — never kill healthy streaming sockets on alt-tab/focus
+    let healedAny = false;
     for (let i = 0; i < activeSpotCount; i++) {
       const ws = this.spotSockets[i];
-      if (!ws || ws.readyState !== WebSocket.OPEN) {
-        anyClosed = true;
-        break;
+      const lastMsg = this.lastSpotSocketMsgLocalMs[i];
+      const isDead =
+        !ws ||
+        ws.readyState === WebSocket.CLOSED ||
+        ws.readyState === WebSocket.CLOSING ||
+        (ws.readyState === WebSocket.CONNECTING && lastMsg > 0 && now - lastMsg > 4500) ||
+        (ws.readyState === WebSocket.OPEN && lastMsg > 0 && now - lastMsg > 3500);
+      if (isDead) {
+        if (ws) {
+          this.safeCloseSocket(ws);
+          this.spotSockets[i] = null;
+        }
+        const nextUrl = isGoldSymbol(this.symbol)
+          ? pool[i % pool.length]
+          : pool[(this.endpointRotationIdx + i) % pool.length];
+        this.connectSpotSocket(i, nextUrl);
+        healedAny = true;
       }
     }
-    if (now - this.lastLivePriceTickLocalMs > 1200 || anyClosed) {
-      this.reconnectNow();
-    } else {
+
+    const futWs = this.futuresWs;
+    const futDead =
+      !futWs ||
+      futWs.readyState === WebSocket.CLOSED ||
+      futWs.readyState === WebSocket.CLOSING ||
+      (futWs.readyState === WebSocket.CONNECTING &&
+        this.lastFuturesSocketMsgLocalMs > 0 &&
+        now - this.lastFuturesSocketMsgLocalMs > 4500) ||
+      (futWs.readyState === WebSocket.OPEN &&
+        this.lastFuturesSocketMsgLocalMs > 0 &&
+        now - this.lastFuturesSocketMsgLocalMs > 3800);
+    if (futDead) {
+      if (futWs) {
+        this.safeCloseSocket(futWs);
+        this.futuresWs = null;
+      }
+      this.connectFutures();
+      healedAny = true;
+    }
+
+    if (!healedAny && now - this.lastLivePriceTickLocalMs > 1200) {
       this.pollRestTickerBridge();
     }
   }
@@ -885,7 +933,7 @@ export class MarketStreamManager {
     const silenceMs = now - this.lastLivePriceTickLocalMs;
     const pool = this.activeEndpoints.spotPool;
 
-    // 1. Check individual Spot / Raw Exchange sockets for zombie stalls (>3500ms without frames)
+    // 1. Check individual Spot / Raw Exchange sockets for zombie stalls (>3500ms open or >4500ms stuck connecting)
     const activeSpotCount = isGoldSymbol(this.symbol) ? 4 : 2;
     for (let i = 0; i < activeSpotCount; i++) {
       const ws = this.spotSockets[i];
@@ -893,6 +941,8 @@ export class MarketStreamManager {
       if (
         !ws ||
         ws.readyState === WebSocket.CLOSED ||
+        ws.readyState === WebSocket.CLOSING ||
+        (ws.readyState === WebSocket.CONNECTING && lastMsg > 0 && now - lastMsg > 4500) ||
         (ws.readyState === WebSocket.OPEN && lastMsg > 0 && now - lastMsg > 3500)
       ) {
         if (ws) {
@@ -906,10 +956,14 @@ export class MarketStreamManager {
       }
     }
 
-    // 2. Check Futures socket for zombie stall (>3800ms without frames)
+    // 2. Check Futures socket for zombie stall (>3800ms open or >4500ms stuck connecting)
     if (
       !this.futuresWs ||
       this.futuresWs.readyState === WebSocket.CLOSED ||
+      this.futuresWs.readyState === WebSocket.CLOSING ||
+      (this.futuresWs.readyState === WebSocket.CONNECTING &&
+        this.lastFuturesSocketMsgLocalMs > 0 &&
+        now - this.lastFuturesSocketMsgLocalMs > 4500) ||
       (this.futuresWs.readyState === WebSocket.OPEN &&
         this.lastFuturesSocketMsgLocalMs > 0 &&
         now - this.lastFuturesSocketMsgLocalMs > 3800)
@@ -1094,7 +1148,7 @@ export class MarketStreamManager {
         if (parsed.updateId > 0) {
           if (
             parsed.updateId <= this.lastSpotDepthUpdateId &&
-            this.lastSpotDepthUpdateId - parsed.updateId < 100000
+            this.lastSpotDepthUpdateId - parsed.updateId < 1e11
           ) {
             return;
           }
@@ -1140,7 +1194,7 @@ export class MarketStreamManager {
       if (parsed.updateId > 0) {
         if (
           parsed.updateId <= this.lastSpotBookUpdateId &&
-          this.lastSpotBookUpdateId - parsed.updateId < 100000
+          this.lastSpotBookUpdateId - parsed.updateId < 1e11
         ) {
           return;
         }
@@ -1165,7 +1219,7 @@ export class MarketStreamManager {
     if (parsed.tradeId > 0) {
       if (
         parsed.tradeId <= this.lastSpotAggTradeId &&
-        this.lastSpotAggTradeId - parsed.tradeId < 100000
+        this.lastSpotAggTradeId - parsed.tradeId < 1e8
       ) {
         return;
       }
@@ -1296,7 +1350,7 @@ export class MarketStreamManager {
               if (parsed.updateId > 0) {
                 if (
                   parsed.updateId <= this.lastSpotDepthUpdateId &&
-                  this.lastSpotDepthUpdateId - parsed.updateId < 100000
+                  this.lastSpotDepthUpdateId - parsed.updateId < 1e11
                 ) {
                   return;
                 }
@@ -1330,7 +1384,7 @@ export class MarketStreamManager {
             if (parsed.updateId > 0) {
               if (
                 parsed.updateId <= this.lastSpotBookUpdateId &&
-                this.lastSpotBookUpdateId - parsed.updateId < 100000
+                this.lastSpotBookUpdateId - parsed.updateId < 1e11
               ) {
                 return;
               }
@@ -1354,7 +1408,7 @@ export class MarketStreamManager {
           if (parsed.tradeId > 0) {
             if (
               parsed.tradeId <= this.lastSpotAggTradeId &&
-              this.lastSpotAggTradeId - parsed.tradeId < 100000
+              this.lastSpotAggTradeId - parsed.tradeId < 1e8
             ) {
               return;
             }
@@ -1391,7 +1445,7 @@ export class MarketStreamManager {
           if (parsed.updateId > 0) {
             if (
               parsed.updateId <= this.lastFuturesBookUpdateId &&
-              this.lastFuturesBookUpdateId - parsed.updateId < 100000
+              this.lastFuturesBookUpdateId - parsed.updateId < 1e11
             ) {
               return;
             }
@@ -1427,7 +1481,7 @@ export class MarketStreamManager {
         if (parsed.tradeId > 0) {
           if (
             parsed.tradeId <= this.lastFuturesAggTradeId &&
-            this.lastFuturesAggTradeId - parsed.tradeId < 100000
+            this.lastFuturesAggTradeId - parsed.tradeId < 1e8
           ) {
             return;
           }

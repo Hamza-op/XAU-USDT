@@ -209,7 +209,7 @@ export default function App() {
 
   const lastBackfillMsRef = useRef<number>(0);
   const backfillInFlightRef = useRef<boolean>(false);
-  const wasHiddenOrBlurredRef = useRef<boolean>(false);
+  const wasHiddenRef = useRef<boolean>(false);
 
   const syncRecentBackfill = useCallback(
     (targetSymbol: MarketSymbol = configRef.current.symbol, force: boolean = false) => {
@@ -245,47 +245,43 @@ export default function App() {
   useEffect(() => {
     const handleWakeAndBackfill = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      const hadAwayState = wasHiddenOrBlurredRef.current;
-      wasHiddenOrBlurredRef.current = false;
+      const wasHidden = wasHiddenRef.current;
+      wasHiddenRef.current = false;
       const exchangeNow = clockCalibrator.getServerNow();
       const gapExists = hasCandleTimelineGap(candleManagerRef.current.getCandles(), exchangeNow);
       const staleFeed = Date.now() - lastPrimaryTickLocalMsRef.current > 2000;
 
-      if (hadAwayState || gapExists || staleFeed) {
+      if (wasHidden || gapExists || staleFeed) {
         streamManagerRef.current?.verifyAndHealConnections();
-        syncRecentBackfill(configRef.current.symbol, hadAwayState || gapExists);
+        if (gapExists || staleFeed) {
+          syncRecentBackfill(configRef.current.symbol, gapExists);
+        }
       }
     };
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
-        wasHiddenOrBlurredRef.current = true;
+        wasHiddenRef.current = true;
         persistCurrentSession();
       } else {
         handleWakeAndBackfill();
       }
     };
 
-    const handleBlur = () => {
-      wasHiddenOrBlurredRef.current = true;
-    };
-
     const flushOnPageHide = () => {
-      wasHiddenOrBlurredRef.current = true;
+      wasHiddenRef.current = true;
       persistCurrentSession();
     };
 
     window.addEventListener('pagehide', flushOnPageHide);
     window.addEventListener('pageshow', handleWakeAndBackfill);
     window.addEventListener('focus', handleWakeAndBackfill);
-    window.addEventListener('blur', handleBlur);
     window.addEventListener('online', handleWakeAndBackfill);
     document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
       window.removeEventListener('pagehide', flushOnPageHide);
       window.removeEventListener('pageshow', handleWakeAndBackfill);
       window.removeEventListener('focus', handleWakeAndBackfill);
-      window.removeEventListener('blur', handleBlur);
       window.removeEventListener('online', handleWakeAndBackfill);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };

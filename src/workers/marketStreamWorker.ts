@@ -8,6 +8,8 @@ let lastBookPostMs = 0;
 let lastBookBid = 0;
 let lastBookAsk = 0;
 let lastDepthPostMs = 0;
+let lastDepthBid = 0;
+let lastDepthAsk = 0;
 
 function initManagers(initialSymbol: MarketSymbol) {
   currentSymbol = initialSymbol;
@@ -48,8 +50,11 @@ function initManagers(initialSymbol: MarketSymbol) {
       },
       onDepthSnapshot: (bidPrice, bidQty, askPrice, askQty, bidDepth5, askDepth5, timeMs) => {
         const now = Date.now();
-        if (now - lastDepthPostMs >= 40) {
+        const bboChanged = bidPrice !== lastDepthBid || askPrice !== lastDepthAsk;
+        if (bboChanged || now - lastDepthPostMs >= 20) {
           lastDepthPostMs = now;
+          lastDepthBid = bidPrice;
+          lastDepthAsk = askPrice;
           self.postMessage({
             type: 'depth',
             bidPrice,

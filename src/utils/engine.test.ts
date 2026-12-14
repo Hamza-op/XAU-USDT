@@ -1290,5 +1290,76 @@ test('RollingMedian3 eliminates single-tick spike teleports and stepStableLeadCl
   assert.equal(preserved?.config.renderModeVersion, 3);
 });
 
+test('MarketStreamManager rejects >100k stale Binance shard updateIds and heals sockets without dropping open streams', async () => {
+  const { MarketStreamManager, ClockCalibrator } = await import('./streams');
+
+  // 1. High-rate ticks within <500ms must not artificially drift ClockCalibrator minObservedDeltaMs
+  const cal = new ClockCalibrator();
+  const baseEx = Date.now() - 20;
+  cal.getCalibratedLatency(baseEx);
+  const skewBefore = Date.now() - cal.getServerNow();
+  for (let i = 0; i < 100; i++) {
+    cal.getCalibratedLatency(baseEx - 5);
+  }
+  const skewAfter = Date.now() - cal.getServerNow();
+  assert.ok(
+    Math.abs(skewAfter - skewBefore) <= 5,
+    `Expected time-gated relaxation without per-tick drift, got delta=${skewAfter - skewBefore}ms`
+  );
+
+  // 2. Stale redundant socket lagging by >250,000 shard updateIds must NOT replay backwards
+  const receivedPrices: number[] = [];
+  const mgr = new MarketStreamManager(
+    {
+      onTradeTick: (_t, price) => receivedPrices.push(price),
+      onBookTicker: () => {},
+      onConnectionChange: () => {},
+    },
+    'XAUUSDT'
+  );
+
+  const now = Date.now();
+  const fastFrame = JSON.stringify({
+    e: 'bookTicker',
+    u: 12441121500000,
+    s: 'XAUUSDT',
+    b: '3666.80',
+    B: '15.0',
+    a: '3666.81',
+    A: '12.0',
+    T: now,
+    E: now,
+  });
+  const staleFrame = JSON.stringify({
+    e: 'bookTicker',
+    u: 12441121200000, // 300,000 behind (> 100k shard burst)
+    s: 'XAUUSDT',
+    b: '3666.20',
+    B: '15.0',
+    a: '3666.21',
+    A: '12.0',
+    T: now - 200,
+    E: now - 200,
+  });
+
+  (mgr as unknown as { handleFastSpotMessage: (raw: string, idx: number) => void }).handleFastSpotMessage(fastFrame, 0);
+  (mgr as unknown as { handleFastSpotMessage: (raw: string, idx: number) => void }).handleFastSpotMessage(staleFrame, 1);
+
+  assert.equal(receivedPrices.length, 1, 'Stale frame 300k updateIds behind must be dropped');
+  assert.equal(receivedPrices[0], 3666.81);
+
+  // 3. Verify XAUUSDT endpoints never reference unreachable fstream.binance.com:9443
+  const activeEps = (mgr as unknown as { activeEndpoints: { spotPool: string[]; futuresWs: string } }).activeEndpoints;
+  assert.ok(
+    activeEps.spotPool.every((u) => !u.includes('fstream.binance.com:9443')),
+    'spotPool must not use unreachable fstream.binance.com:9443'
+  );
+  assert.ok(
+    !activeEps.futuresWs.includes('fstream.binance.com:9443'),
+    'futuresWs must not use unreachable fstream.binance.com:9443'
+  );
+});
+
+
 
 

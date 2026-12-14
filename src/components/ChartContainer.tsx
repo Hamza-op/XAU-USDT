@@ -1545,7 +1545,7 @@ export const ChartContainer = memo(
                   smoothDisplayedCloseRef.current,
                   target.close,
                   target.open,
-                  isGold ? 0.02 : 0.5
+                  isGold ? 0.01 : 0.25
                 )
               : stepAdaptiveSmoothClose(
                   smoothDisplayedCloseRef.current,
