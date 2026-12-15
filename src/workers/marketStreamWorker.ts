@@ -1,8 +1,15 @@
 import { BookTicker, GoldVenueId, isGoldSymbol, MarketSymbol } from '../types/terminal';
-import { clockCalibrator, GoldPeerStreamManager, MarketStreamManager } from '../utils/streams';
+import {
+  clockCalibrator,
+  GoldPeerStreamManager,
+  MarketStreamManager,
+  UpstreamGoldLeadManager,
+  UpstreamLeadVenueId,
+} from '../utils/streams';
 
 let streamManager: MarketStreamManager | null = null;
 let peerManager: GoldPeerStreamManager | null = null;
+let upstreamLeadManager: UpstreamGoldLeadManager | null = null;
 let currentSymbol: MarketSymbol = 'XAUUSDT';
 let lastBookPostMs = 0;
 let lastBookBid = 0;
@@ -21,6 +28,9 @@ let pendingDepth: {
   bidDepth5: number;
   askDepth5: number;
   timeMs: number;
+  bids5?: [number, number][];
+  asks5?: [number, number][];
+  l5Imb?: number;
 } | null = null;
 let microFlushScheduled = false;
 
@@ -41,6 +51,9 @@ function scheduleAuxiliaryFlush() {
         bidDepth5: d.bidDepth5,
         askDepth5: d.askDepth5,
         timeMs: d.timeMs,
+        bids5: d.bids5,
+        asks5: d.asks5,
+        l5Imb: d.l5Imb,
       });
     } else if (pendingBook) {
       const b = pendingBook;
@@ -58,12 +71,15 @@ function scheduleAuxiliaryFlush() {
         bidDepth5: d.bidDepth5,
         askDepth5: d.askDepth5,
         timeMs: d.timeMs,
+        bids5: d.bids5,
+        asks5: d.asks5,
+        l5Imb: d.l5Imb,
       });
     }
   });
 }
 
-function initManagers(initialSymbol: MarketSymbol) {
+function initManagers(initialSymbol: MarketSymbol, swissquoteProxyUrl?: string | null) {
   currentSymbol = initialSymbol;
   clockCalibrator.start();
 
@@ -76,6 +92,18 @@ function initManagers(initialSymbol: MarketSymbol) {
     }
   );
 
+  upstreamLeadManager = new UpstreamGoldLeadManager(
+    (venue: UpstreamLeadVenueId, bid: number, ask: number, timeMs: number) => {
+      self.postMessage({ type: 'upstreamLead', venue, bid, ask, timeMs });
+    },
+    (venue: UpstreamLeadVenueId, connected: boolean) => {
+      self.postMessage({ type: 'upstreamLeadConn', venue, connected });
+    }
+  );
+  if (swissquoteProxyUrl) {
+    upstreamLeadManager.setSwissquoteProxyUrl(swissquoteProxyUrl);
+  }
+
   streamManager = new MarketStreamManager(
     {
       onTradeTick: (timeMs, price, qty, isBuyerMaker, source, exchangeTimeMs, isBookLead) => {
@@ -83,6 +111,10 @@ function initManagers(initialSymbol: MarketSymbol) {
         const d = pendingDepth;
         pendingBook = null;
         pendingDepth = null;
+        const latencyMs =
+          exchangeTimeMs > 0
+            ? clockCalibrator.getCalibratedLatency(exchangeTimeMs)
+            : clockCalibrator.getLastTransportFloorMs();
         self.postMessage({
           type: 'tick',
           timeMs,
@@ -92,6 +124,9 @@ function initManagers(initialSymbol: MarketSymbol) {
           source,
           exchangeTimeMs,
           isBookLead,
+          latencyMs,
+          clockSkewMs: clockCalibrator.getClockSkewMs(),
+          transportFloorMs: clockCalibrator.getLastTransportFloorMs(),
           bookTicker: b?.bookTicker,
           bookSource: b?.source,
           depth: d,
@@ -108,16 +143,44 @@ function initManagers(initialSymbol: MarketSymbol) {
           scheduleAuxiliaryFlush();
         }
       },
-      onDepthSnapshot: (bidPrice, bidQty, askPrice, askQty, bidDepth5, askDepth5, timeMs) => {
+      onDepthSnapshot: (
+        bidPrice,
+        bidQty,
+        askPrice,
+        askQty,
+        bidDepth5,
+        askDepth5,
+        timeMs,
+        bids5,
+        asks5,
+        l5Imb
+      ) => {
         const now = Date.now();
         const bboChanged = bidPrice !== lastDepthBid || askPrice !== lastDepthAsk;
         if (bboChanged || now - lastDepthPostMs >= 25) {
           lastDepthPostMs = now;
           lastDepthBid = bidPrice;
           lastDepthAsk = askPrice;
-          pendingDepth = { bidPrice, bidQty, askPrice, askQty, bidDepth5, askDepth5, timeMs };
+          pendingDepth = {
+            bidPrice,
+            bidQty,
+            askPrice,
+            askQty,
+            bidDepth5,
+            askDepth5,
+            timeMs,
+            bids5: bids5 ?? pendingDepth?.bids5,
+            asks5: asks5 ?? pendingDepth?.asks5,
+            l5Imb: l5Imb ?? pendingDepth?.l5Imb,
+          };
           scheduleAuxiliaryFlush();
         }
+      },
+      onDepth20: (l20Imb, bidWeight20, askWeight20, timeMs) => {
+        self.postMessage({ type: 'depth20', l20Imb, bidWeight20, askWeight20, timeMs });
+      },
+      onMarkIndex: (markPrice, indexPrice, timeMs, fundingRate) => {
+        self.postMessage({ type: 'markIndex', markPrice, indexPrice, timeMs, fundingRate });
       },
       onConnectionChange: (stream, connected) => {
         self.postMessage({ type: 'conn', stream, connected });
@@ -132,6 +195,7 @@ function initManagers(initialSymbol: MarketSymbol) {
   streamManager.connect();
   if (isGoldSymbol(initialSymbol)) {
     peerManager.start();
+    upstreamLeadManager.start();
   }
 }
 
@@ -142,7 +206,7 @@ self.onmessage = (ev: MessageEvent) => {
   switch (msg.cmd) {
     case 'connect':
       if (!streamManager) {
-        initManagers(msg.symbol || 'XAUUSDT');
+        initManagers(msg.symbol || 'XAUUSDT', msg.swissquoteProxyUrl ?? null);
       }
       break;
     case 'setSymbol':
@@ -150,9 +214,14 @@ self.onmessage = (ev: MessageEvent) => {
       streamManager?.setSymbol(msg.symbol, msg.anchorPrice || 0);
       if (isGoldSymbol(currentSymbol)) {
         peerManager?.start();
+        upstreamLeadManager?.start();
       } else {
         peerManager?.stop();
+        upstreamLeadManager?.stop();
       }
+      break;
+    case 'setSwissquoteProxyUrl':
+      upstreamLeadManager?.setSwissquoteProxyUrl(msg.url ?? null);
       break;
     case 'setAnchorPrice':
       streamManager?.setAnchorPrice(msg.price || 0);
@@ -163,13 +232,16 @@ self.onmessage = (ev: MessageEvent) => {
     case 'verifyAndHeal':
       streamManager?.verifyAndHealConnections();
       peerManager?.verifyAndHeal();
+      upstreamLeadManager?.verifyAndHeal();
       break;
     case 'setSimulation':
       streamManager?.setSimulationMode(Boolean(msg.enabled), msg.isManual !== false);
       if (msg.enabled) {
         peerManager?.stop();
+        upstreamLeadManager?.stop();
       } else if (isGoldSymbol(currentSymbol)) {
         peerManager?.start();
+        upstreamLeadManager?.start();
       }
       break;
     case 'injectImpulse':
@@ -179,8 +251,10 @@ self.onmessage = (ev: MessageEvent) => {
       clockCalibrator.stop();
       streamManager?.disconnect();
       peerManager?.stop();
+      upstreamLeadManager?.stop();
       streamManager = null;
       peerManager = null;
+      upstreamLeadManager = null;
       break;
   }
 };

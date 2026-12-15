@@ -74,6 +74,74 @@ export interface CrossVenueConsensus {
   venues: VenueQuote[];
 }
 
+export type BookLevel = [number, number]; // [price, qty]
+
+export interface DepthL5Snapshot {
+  bidPrice: number;
+  bidQty: number;
+  askPrice: number;
+  askQty: number;
+  bidDepth5: number;
+  askDepth5: number;
+  bids5?: BookLevel[];
+  asks5?: BookLevel[];
+  l5Imb?: number;
+  timeMs: number;
+}
+
+export interface DepthL20Imbalance {
+  l20Imb: number;
+  bidWeight20: number;
+  askWeight20: number;
+  timeMs: number;
+}
+
+export interface MarkIndexUpdate {
+  markPrice: number;
+  indexPrice: number;
+  fundingRate?: number;
+  timeMs: number;
+}
+
+export type UpstreamLeadVenue = 'extended' | 'lighter' | 'swissquote';
+
+export interface UpstreamLeadSignal {
+  direction: 'LONG' | 'SHORT' | 'NEUTRAL';
+  venue: string;
+  jumpUsd: number;
+  divUsd: number;
+  projectedPrice: number;
+  confidence: number;
+}
+
+export type AlphaRegime =
+  | 'NEUTRAL'
+  | 'UPSTREAM_LEAD'
+  | 'BOOK_PRESSURE'
+  | 'WHALE_BREAKOUT'
+  | 'WALL_EATER'
+  | 'SWEEP_REVERSAL'
+  | 'BLOWOFF_FADE'
+  | 'BOOK_FLIP_EXIT'
+  | 'TRAIL_EXIT';
+
+export interface ActiveSweep5m {
+  direction: 'LONG' | 'SHORT';
+  sweptLevel: number;
+  rejectionUsd: number;
+}
+
+export interface ActiveTradeCoach {
+  direction: 'LONG' | 'SHORT';
+  regime: AlphaRegime;
+  entryPrice: number;
+  peakPrice: number;
+  pnlUsd: number;
+  shouldExit: boolean;
+  exitReason?: string;
+  ageSec: number;
+}
+
 export interface GoldMicrostructureState {
   efficiencyRatio: number;
   reversals2s: number;
@@ -92,6 +160,21 @@ export interface GoldMicrostructureState {
     strength: number;
     reason: string;
   };
+  multiBookScore?: number; // -100..+100, 0.30*L1 + 0.40*L5_exp(0.55) + 0.30*L20_exp(0.25)
+  l5Imb?: number; // -1..+1
+  l20Imb?: number; // -1..+1
+  ofiCks3s?: number; // -100..+100, harmonic 5-level CKS OFI over 3.0s
+  whaleCvd10s?: number; // USD net delta of prints >= $5,000 over 10s
+  whaleCvd5s?: number; // USD net delta of prints >= $5,000 over 5s
+  wallEaterDirection?: 'LONG' | 'SHORT' | 'NEUTRAL';
+  indexPrice?: number;
+  basisUsd?: number; // perpMid - indexPrice
+  basisZ30m?: number;
+  activeSweep5m?: ActiveSweep5m | null;
+  upstreamLead?: UpstreamLeadSignal;
+  alphaRegime?: AlphaRegime;
+  activeTradeCoach?: ActiveTradeCoach | null;
+  priceMove60s?: number;
 }
 
 export interface SignalState {
@@ -114,6 +197,9 @@ export interface SignalState {
   efficiencyRatio?: number;
   ofiScore?: number;
   tradeRoyaleGhostPrice?: number;
+  regime?: AlphaRegime;
+  exitReason?: string;
+  activeTradeCoach?: ActiveTradeCoach | null;
 }
 
 export type LiquidityTimeframe = '5M' | '15M' | '1H' | '1D';
@@ -199,7 +285,7 @@ export interface LiquidityState {
 export interface TerminalConfig {
   symbol: MarketSymbol;
   lagSeconds: number; // 0.0 to 5.0, default 0.0 (Zero Delay)
-  gapThreshold: number; // default 25 for BTCUSDT, 2.0 for XAUUSD
+  gapThreshold: number; // default 25 for BTCUSDT, 0.8 for XAUUSDT
   min3sVolume: number; // min volume in USDT for valid breakout
   activeFeed: 'spot' | 'futures';
   showLiquidity?: boolean; // default true

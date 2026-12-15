@@ -27,8 +27,11 @@ test('getMarketPreset returns fast low-latency presets for Main XAU/USDT and BTC
   assert.equal(btc.defaultGapThreshold, 25);
   assert.equal(gold.symbol, 'XAUUSDT');
   assert.equal(gold.shortLabel, 'XAU/USDT');
-  assert.equal(gold.defaultGapThreshold, 2.0);
+  assert.equal(gold.defaultGapThreshold, 0.8);
+  assert.equal(gold.gapMin, 0.3);
+  assert.equal(gold.gapStep, 0.1);
   assert.equal(gold.defaultMin3sVolume, 25000);
+  assert.equal(DEFAULT_TERMINAL_CONFIG.gapThreshold, 0.8);
 });
 
 test('RingPriceBuffer stores and retrieves delayed prices and self-heals on minor clock skew', () => {
@@ -1224,17 +1227,36 @@ test('TradeRoyaleGhostTracker models 1s+200ms+700ms lag and SignalEvaluator Gold
   assert.ok((cleanLong.convictionScore ?? 0) >= 75);
 });
 
-test('computePreMoveLead detects L5 OFI + peer lead and ExtremeTickGlitchGuard blocks single-frame phantom spikes', async () => {
+test('computePreMoveLead uses MultiBook + CKS OFI (without inverted peerBull bug) and ExtremeTickGlitchGuard blocks phantom spikes', async () => {
   const { computePreMoveLead, ExtremeTickGlitchGuard } = await import('./engine');
 
+  // New MultiBook + CKS OFI primary lead
+  const mbBull = computePreMoveLead(44, -0.04, 62, 4, 54);
+  assert.equal(mbBull.direction, 'LONG');
+  assert.equal(mbBull.reason, 'MULTIBOOK + CKS OFI');
+  assert.ok(mbBull.strength >= 45);
+
+  const mbBear = computePreMoveLead(-45, 0.04, 38, 4, -52);
+  assert.equal(mbBear.direction, 'SHORT');
+  assert.equal(mbBear.reason, 'MULTIBOOK + CKS OFI');
+
+  // Backward-compatible OFI + L1 imbalance fallback when multiBookScore is omitted
   const bull = computePreMoveLead(68, 0.18, 70, 4);
   assert.equal(bull.direction, 'LONG');
-  assert.equal(bull.reason, 'L5 OFI + PEER LEAD');
+  assert.equal(bull.reason, 'L5 BOOK SWEEP');
   assert.ok(bull.strength >= 50);
 
   const bear = computePreMoveLead(-70, -0.02, 30, 4);
   assert.equal(bear.direction, 'SHORT');
   assert.equal(bear.reason, 'L5 BOOK SWEEP');
+
+  // Inverted peerFair - binance >= +$0.12 WITHOUT strong OFI/MultiBook must stay NEUTRAL
+  const oldBrokenPeerLead = computePreMoveLead(24, 0.22, 55, 4);
+  assert.equal(oldBrokenPeerLead.direction, 'NEUTRAL');
+
+  // Extreme single-venue outlier guard suppresses chasing when 2+ peers lag >= $1.50 behind
+  const outlierSuppressed = computePreMoveLead(55, -1.75, 65, 3, 60);
+  assert.equal(outlierSuppressed.direction, 'NEUTRAL');
 
   const neutral = computePreMoveLead(10, 0.02, 50, 4);
   assert.equal(neutral.direction, 'NEUTRAL');
@@ -1390,6 +1412,467 @@ test('computeOrderBookLeadPrice reacts immediately on $0.01 spread book shifts a
   const full = cv.getConsensus(t + 120, 0.3, true);
   assert.equal(full.venues.length, 5, 'Full path must populate all 5 venue rows for Radar drawer');
   assert.equal(full.venues[0].hz, 1);
+});
+
+test('OrderFlowImbalanceTracker computes harmonic L5 CKS OFI (3.0s) and MultiBook with L20 staleness re-weighting', async () => {
+  const { OrderFlowImbalanceTracker } = await import('./engine');
+  const ofi = new OrderFlowImbalanceTracker();
+  const t0 = 1797400000000;
+
+  // Initial balanced L5 snapshot
+  ofi.updateBook(
+    t0,
+    3700.0,
+    10,
+    3700.01,
+    10,
+    50,
+    50,
+    [
+      [3700.0, 10],
+      [3699.99, 10],
+      [3699.98, 10],
+      [3699.97, 10],
+      [3699.96, 10],
+    ],
+    [
+      [3700.01, 10],
+      [3700.02, 10],
+      [3700.03, 10],
+      [3700.04, 10],
+      [3700.05, 10],
+    ]
+  );
+
+  // Bullish step-up on bids + asks lifted/retreating across all 5 levels
+  ofi.updateBook(
+    t0 + 250,
+    3700.01,
+    24,
+    3700.02,
+    4,
+    92,
+    20,
+    [
+      [3700.01, 24],
+      [3700.0, 22],
+      [3699.99, 18],
+      [3699.98, 16],
+      [3699.97, 12],
+    ],
+    [
+      [3700.02, 4],
+      [3700.03, 4],
+      [3700.04, 4],
+      [3700.05, 4],
+      [3700.06, 4],
+    ]
+  );
+  ofi.updateDepth20(0.62, t0 + 250);
+
+  const res3s = ofi.computeOfi(t0 + 2800, 3000);
+  assert.ok(res3s.ofiScore >= 85, `Expected strong positive 3.0s harmonic CKS OFI, got ${res3s.ofiScore}`);
+  assert.ok(res3s.l5Imb > 0.55, `Expected positive exp-weighted l5Imb, got ${res3s.l5Imb}`);
+
+  const mbFresh = ofi.computeMultiBook(24, 4, t0 + 280);
+  assert.equal(mbFresh.hasL20, true);
+  assert.ok(mbFresh.multiBook >= 0.6 && mbFresh.multiBookScore >= 60);
+
+  // After 2.5s without L20 update (>2s stale threshold), MultiBook gracefully re-weights to L1+L5
+  ofi.updateBook(
+    t0 + 2500,
+    3700.01,
+    24,
+    3700.02,
+    4,
+    92,
+    20,
+    [
+      [3700.01, 24],
+      [3700.0, 22],
+      [3699.99, 18],
+      [3699.98, 16],
+      [3699.97, 12],
+    ],
+    [
+      [3700.02, 4],
+      [3700.03, 4],
+      [3700.04, 4],
+      [3700.05, 4],
+      [3700.06, 4],
+    ]
+  );
+  const mbStaleL20 = ofi.computeMultiBook(24, 4);
+  assert.equal(mbStaleL20.hasL20, false);
+  const expectedL1 = (24 - 4) / 28;
+  const expectedNoL20 = (0.3 * expectedL1 + 0.4 * mbStaleL20.l5Imb) / 0.7;
+  assert.ok(
+    Math.abs(mbStaleL20.multiBook - expectedNoL20) < 0.01,
+    `Expected re-weighted L1+L5 MultiBook ${expectedNoL20.toFixed(4)}, got ${mbStaleL20.multiBook}`
+  );
+});
+
+test('RollingDeltaTracker tracks 10s whale CVD (>= $5k prints) and Wall-Eater absorption without breaking 3s stats', () => {
+  const tracker = new RollingDeltaTracker();
+  const now = 1797400010000;
+
+  // Retail prints (< $5k) + Whale buy prints (>= $5k) inside 10s while price moves only +$0.08 (<= $0.20)
+  tracker.addTrade(now - 9000, 3700.0, 1.0, false, 'futures'); // $3,700 retail buy (excluded from whaleCvd)
+  tracker.addTrade(now - 8000, 3700.02, 10.0, false, 'futures'); // $37,000.20 whale buy
+  tracker.addTrade(now - 4000, 3700.05, 12.0, false, 'futures'); // $44,400.60 whale buy (within 5s & 10s)
+  tracker.addTrade(now - 2000, 3700.08, 6.0, false, 'spot'); // $22,200.48 whale buy (within 3s, 5s, 10s)
+  tracker.addTrade(now - 1000, 3700.08, 2.0, true, 'spot'); // $7,400.16 whale sell
+
+  const s = tracker.computeStats(now);
+  assert.equal(s.wallEaterDirection, 'LONG');
+  assert.ok(s.total10sVolume > 100000);
+  assert.ok(s.whaleCvd10s > 95000, `Expected whaleCvd10s > 95k, got ${s.whaleCvd10s}`);
+  assert.ok(s.whaleCvd5s > 55000 && s.whaleCvd5s < s.whaleCvd10s);
+  assert.ok(Math.abs(s.priceMove10s - 0.08) < 0.005);
+  assert.ok(s.net3sDelta > 14000);
+
+  // If price ran +$0.35 (> $0.20), it is NOT a pinned Wall-Eater
+  tracker.addTrade(now - 100, 3700.35, 1.0, false, 'futures');
+  const sMoved = tracker.computeStats(now);
+  assert.equal(sMoved.wallEaterDirection, 'NEUTRAL');
+
+  // Test SHORT Wall-Eater
+  tracker.clear();
+  tracker.addTrade(now - 7000, 3700.2, 20.0, true, 'futures'); // $74,004 sell
+  tracker.addTrade(now - 2000, 3700.1, 15.0, true, 'futures'); // $55,501.5 sell
+  const sShort = tracker.computeStats(now);
+  assert.equal(sShort.wallEaterDirection, 'SHORT');
+  assert.ok(sShort.whaleCvd10s < -120000);
+});
+
+test('IndexBasisTracker maintains 30m O(1) ring buffer and detects Perp-Index basis Z-score spikes', async () => {
+  const { IndexBasisTracker } = await import('./engine');
+  const tracker = new IndexBasisTracker();
+  const baseMs = 1797400000000;
+
+  // Feed 60 baseline 1Hz samples with small oscillation around basis = +$1.00
+  for (let i = 0; i < 60; i++) {
+    const osc = (i % 2 === 0 ? 1 : -1) * 0.08;
+    tracker.update(3701.0 + osc, 3700.0, baseMs + i * 1000, 3700.9);
+  }
+  const steady = tracker.getState();
+  assert.equal(steady.sampleCount, 60);
+  assert.ok(Math.abs(steady.meanBasis - 1.0) < 0.02);
+  assert.ok(Math.abs(steady.basisZ30m) < 1.5);
+
+  // Basis blows out to +$1.80 -> strong positive Z-score
+  const spike = tracker.update(3701.8, 3700.0, baseMs + 60_000, 3701.6);
+  assert.ok(spike.basisUsd > 1.75);
+  assert.ok(spike.basisZ30m >= 3.0, `Expected basisZ30m >= 3.0 on +$0.80 spike, got ${spike.basisZ30m}`);
+
+  // Verify 1800-sample ring cap evicts cleanly
+  for (let i = 61; i < 1850; i++) {
+    tracker.update(3701.0, 3700.0, baseMs + i * 1000);
+  }
+  assert.equal(tracker.getState().sampleCount, 1800);
+});
+
+test('Rolling5mSweepTracker detects 5m High/Low sweeps (>= $0.05) with >= $0.15 rejection inside range', async () => {
+  const { Rolling5mSweepTracker } = await import('./engine');
+  const tracker = new Rolling5mSweepTracker();
+  const t0 = 1797400000000;
+
+  // Establish chronological 5m range [3700.00 .. 3702.00] from t0 to t0+225s
+  for (let s = 0; s <= 225; s += 15) {
+    const px = s === 60 ? 3702.0 : s === 120 ? 3700.0 : s === 225 ? 3701.2 : 3701.0;
+    tracker.update(t0 + s * 1000, px);
+  }
+
+  // Sweep of only $0.03 (< $0.05) does not trigger even with pullback
+  tracker.update(t0 + 232_000, 3702.03);
+  assert.equal(tracker.update(t0 + 233_000, 3701.85), null);
+
+  // Forming 10s window [t+231s .. t+240s]: sweeps $0.12 above 5m high -> 3702.12, then rejects $0.22 back to 3701.90
+  tracker.update(t0 + 235_000, 3702.12);
+  const noRejectYet = tracker.update(t0 + 236_000, 3702.04); // only $0.08 rejection
+  assert.equal(noRejectYet, null);
+
+  const shortSweep = tracker.update(t0 + 238_000, 3701.9);
+  assert.ok(shortSweep !== null);
+  assert.equal(shortSweep.direction, 'SHORT');
+  assert.equal(shortSweep.sweptLevel, 3702.0);
+  assert.ok(shortSweep.rejectionUsd >= 0.21);
+
+  // Test LONG sweep below 5m low (seeded from 1m candles)
+  tracker.clear();
+  const baseSec = 1797400000;
+  tracker.seedFromCandles([
+    { time: baseSec, open: 3701.0, high: 3702.0, low: 3700.0, close: 3701.0, volume: 100 },
+    { time: baseSec + 60, open: 3701.0, high: 3701.8, low: 3700.2, close: 3700.9, volume: 100 },
+    { time: baseSec + 120, open: 3700.9, high: 3701.5, low: 3700.1, close: 3700.6, volume: 100 },
+  ]);
+  tracker.update((baseSec + 185) * 1000, 3699.92); // sweeps -$0.08 below 3700.00
+  const longSweep = tracker.update((baseSec + 187) * 1000, 3700.12); // bounces +$0.20 inside
+  assert.ok(longSweep !== null);
+  assert.equal(longSweep.direction, 'LONG');
+  assert.equal(longSweep.sweptLevel, 3700.0);
+  assert.ok(longSweep.rejectionUsd >= 0.19);
+});
+
+test('UpstreamLeadTracker normalizes venue basis and emits lead signals on >=$0.10 500ms jump + >=$0.08 divergence', async () => {
+  const { UpstreamLeadTracker } = await import('./engine');
+  const tracker = new UpstreamLeadTracker();
+  const t0 = 1797400000000;
+
+  tracker.updateBinance(3700.0, t0);
+  // Swissquote has ~$4.60 basis below Binance XAUUSDT; Extended ~$3.96 below
+  tracker.updateLeader('swissquote', 3695.15, 3695.65, t0);
+  tracker.updateLeader('extended', 3696.03, 3696.05, t0 + 10);
+  assert.equal(tracker.evaluate(t0 + 50).direction, 'NEUTRAL');
+
+  // Swissquote jumps +$0.18 while Binance stays at 3700.00
+  tracker.updateLeader('swissquote', 3695.33, 3695.83, t0 + 250);
+  const sqLead = tracker.evaluate(t0 + 260);
+  assert.equal(sqLead.direction, 'LONG');
+  assert.equal(sqLead.venue, 'swissquote');
+  assert.ok(sqLead.jumpUsd >= 0.17);
+  assert.ok(sqLead.divUsd >= 0.17);
+  assert.ok(sqLead.confidence >= 80);
+
+  // Once Binance catches up to 3700.18, divergence closes and lead clears
+  tracker.updateBinance(3700.18, t0 + 350);
+  assert.equal(tracker.evaluate(t0 + 360).direction, 'NEUTRAL');
+});
+
+test('SignalEvaluator 3-Regime Gold Alpha + UPSTREAM_LEAD + 120s BookFlip/Trail/WhaleFlip Exits', () => {
+  const evaluator = new SignalEvaluator();
+  const baseStats = {
+    net3sDelta: 10000,
+    total3sVolume: 40000,
+    buyAggressionPct: 60,
+    sellAggressionPct: 40,
+    net1sDelta: 5000,
+  };
+  const baseMicro = {
+    efficiencyRatio: 0.72,
+    reversals2s: 0,
+    velocityUsdPerSec: 0.4,
+    ofiScore: 10,
+    spreadUsd: 0.01,
+    spreadRatio: 1.0,
+    atr1m: 0.9,
+    volatilityRegime: 'NORMAL' as const,
+    effectiveThreshold: 0.8,
+    tradeRoyaleGhostPrice: 3700.0,
+    tradeRoyaleEdgeUsd: 0.05,
+    consensus: {
+      activePeerCount: 4,
+      totalPeerCount: 4,
+      confirmingLongCount: 2,
+      confirmingShortCount: 0,
+      fairValuePrice: 3700.0,
+      leadDeltaUsd: 0,
+      direction: 'NEUTRAL' as const,
+      isSingleVenueDivergence: false,
+      venues: [],
+    },
+    antiFakeoutShield: true,
+    adaptiveAtrThreshold: true,
+  };
+
+  let t = 1797400000000;
+
+  // 1. Regime 1: BOOK_PRESSURE -> HOLD -> BOOK_FLIP_EXIT after 1.5s
+  const bookLong = evaluator.evaluate(t, 3700.0, 3700.0, 0.8, 25000, baseStats, false, {
+    ...baseMicro,
+    multiBookScore: 56,
+    ofiCks3s: 48,
+    spreadUsd: 0.01,
+  });
+  assert.equal(bookLong.type, 'LONG');
+  assert.equal(bookLong.regime, 'BOOK_PRESSURE');
+  assert.equal(bookLong.activeTradeCoach?.direction, 'LONG');
+
+  // After 2.0s, book flips bearish against position -> BOOK_FLIP_EXIT
+  t += 2000;
+  const bookFlip = evaluator.evaluate(t, 3700.18, 3700.0, 0.8, 25000, baseStats, false, {
+    ...baseMicro,
+    multiBookScore: -24,
+    ofiCks3s: -18,
+  });
+  assert.equal(bookFlip.type, 'TAKE_PROFIT');
+  assert.equal(bookFlip.regime, 'BOOK_FLIP_EXIT');
+  assert.equal(bookFlip.activeTradeCoach?.shouldExit, true);
+  assert.ok(Math.abs((bookFlip.activeTradeCoach?.pnlUsd ?? 0) - 0.18) < 0.001);
+
+  // 2. Scalp TRAIL_EXIT (+$0.25 peak -> $0.12 pullback)
+  evaluator.reset();
+  t += 5000;
+  const upstreamEntry = evaluator.evaluate(t, 3700.0, 3700.0, 0.8, 25000, baseStats, false, {
+    ...baseMicro,
+    upstreamLead: {
+      direction: 'LONG',
+      venue: 'extended',
+      jumpUsd: 0.14,
+      divUsd: 0.12,
+      projectedPrice: 3700.12,
+      confidence: 84,
+    },
+  });
+  assert.equal(upstreamEntry.type, 'LONG');
+  assert.equal(upstreamEntry.regime, 'UPSTREAM_LEAD');
+
+  t += 3000;
+  evaluator.evaluate(t, 3700.3, 3700.0, 0.8, 25000, baseStats, false, baseMicro); // peak +$0.30
+  t += 1000;
+  const scalpTrail = evaluator.evaluate(t, 3700.17, 3700.0, 0.8, 25000, baseStats, false, baseMicro); // pullback $0.13 >= $0.12
+  assert.equal(scalpTrail.type, 'TAKE_PROFIT');
+  assert.equal(scalpTrail.regime, 'TRAIL_EXIT');
+
+  // 3. Regime 2: WHALE_BREAKOUT & WALL_EATER
+  evaluator.reset();
+  t += 5000;
+  const whaleSig = evaluator.evaluate(t, 3700.0, 3700.0, 0.8, 25000, baseStats, false, {
+    ...baseMicro,
+    whaleCvd10s: 88000,
+  });
+  assert.equal(whaleSig.type, 'LONG');
+  assert.equal(whaleSig.regime, 'WHALE_BREAKOUT');
+
+  // Whale 5s flip >= $55k against LONG triggers exit after 1.5s
+  t += 2000;
+  const whaleFlipExit = evaluator.evaluate(t, 3700.1, 3700.0, 0.8, 25000, baseStats, false, {
+    ...baseMicro,
+    whaleCvd5s: -62000,
+  });
+  assert.equal(whaleFlipExit.type, 'TAKE_PROFIT');
+  assert.equal(whaleFlipExit.regime, 'TRAIL_EXIT');
+
+  evaluator.reset();
+  t += 5000;
+  const wallSig = evaluator.evaluate(t, 3700.0, 3700.0, 0.8, 25000, baseStats, false, {
+    ...baseMicro,
+    wallEaterDirection: 'SHORT',
+  });
+  assert.equal(wallSig.type, 'SHORT');
+  assert.equal(wallSig.regime, 'WALL_EATER');
+
+  // 4. Regime 3: SWEEP_REVERSAL & BLOWOFF_FADE + Swing Trail Exit (+$0.45 / -$0.22)
+  evaluator.reset();
+  t += 5000;
+  const sweepSig = evaluator.evaluate(t, 3701.88, 3701.8, 0.8, 25000, baseStats, false, {
+    ...baseMicro,
+    activeSweep5m: { direction: 'SHORT', sweptLevel: 3702.0, rejectionUsd: 0.24 },
+  });
+  assert.equal(sweepSig.type, 'SHORT');
+  assert.equal(sweepSig.regime, 'SWEEP_REVERSAL');
+
+  // Swing trail: drops +$0.50 favorable to 3701.38, then bounces $0.24 against to 3701.62
+  t += 10000;
+  evaluator.evaluate(t, 3701.38, 3701.4, 0.8, 25000, baseStats, false, baseMicro);
+  t += 5000;
+  const swingTrail = evaluator.evaluate(t, 3701.62, 3701.4, 0.8, 25000, baseStats, false, baseMicro);
+  assert.equal(swingTrail.type, 'TAKE_PROFIT');
+  assert.equal(swingTrail.regime, 'TRAIL_EXIT');
+
+  // Blowoff Fade boosted by BasisZ >= 1.2
+  evaluator.reset();
+  t += 5000;
+  const blowoffNoBasis = evaluator.evaluate(t, 3702.1, 3701.8, 0.8, 25000, baseStats, false, {
+    ...baseMicro,
+    atr1m: 1.0,
+    priceMove60s: 2.1,
+    basisZ30m: 0.2,
+  });
+  assert.equal(blowoffNoBasis.type, 'SHORT');
+  assert.equal(blowoffNoBasis.regime, 'BLOWOFF_FADE');
+
+  evaluator.reset();
+  t += 5000;
+  const blowoffWithBasis = evaluator.evaluate(t, 3702.1, 3701.8, 0.8, 25000, baseStats, false, {
+    ...baseMicro,
+    atr1m: 1.0,
+    priceMove60s: 2.1,
+    basisZ30m: 1.6,
+  });
+  assert.equal(blowoffWithBasis.type, 'SHORT');
+  assert.equal(blowoffWithBasis.regime, 'BLOWOFF_FADE');
+  assert.ok((blowoffWithBasis.convictionScore ?? 0) > (blowoffNoBasis.convictionScore ?? 0));
+});
+
+test('AudioSniperEngine synthesizes distinct WebAudio cues across regimes and respects cooldown', async () => {
+  const { AudioSniperEngine } = await import('./audio');
+  const pulses: Array<{ type: string; freqs: number[]; start: number }> = [];
+
+  class MockAudioContext {
+    public state = 'running';
+    public currentTime = 1.0;
+    public destination = {};
+    public resume = async () => {};
+    public createOscillator() {
+      const entry = { type: 'sine', freqs: [] as number[], start: 0 };
+      return {
+        set type(v: string) {
+          entry.type = v;
+        },
+        frequency: {
+          setValueAtTime: (f: number) => {
+            entry.freqs.push(f);
+          },
+          exponentialRampToValueAtTime: (f: number) => {
+            entry.freqs.push(f);
+          },
+        },
+        connect: () => {},
+        start: (t: number) => {
+          entry.start = t;
+          pulses.push(entry);
+        },
+        stop: () => {},
+      };
+    }
+    public createGain() {
+      return {
+        gain: {
+          setValueAtTime: () => {},
+          exponentialRampToValueAtTime: () => {},
+        },
+        connect: () => {},
+      };
+    }
+  }
+
+  const g = globalThis as unknown as { window?: { AudioContext?: unknown } };
+  const prevWindow = g.window;
+  g.window = { AudioContext: MockAudioContext };
+
+  try {
+    const audio = new AudioSniperEngine();
+    audio.setEnabled(true);
+
+    // Rising double-chirp for BOOK_PRESSURE LONG (2 oscillators)
+    audio.playSignal('LONG', 'BOOK_PRESSURE');
+    assert.equal(pulses.length, 2);
+    assert.ok(pulses[1].freqs[0] > pulses[0].freqs[0]);
+
+    // Triple-tick for SWEEP_REVERSAL SHORT (3 oscillators)
+    pulses.length = 0;
+    audio.playSignal('SHORT', 'SWEEP_REVERSAL');
+    assert.equal(pulses.length, 3);
+    assert.ok(pulses[2].freqs[0] < pulses[0].freqs[0]);
+
+    // Double-bell for BOOK_FLIP_EXIT (2 sine oscillators)
+    pulses.length = 0;
+    audio.playSignal('TAKE_PROFIT', 'BOOK_FLIP_EXIT');
+    assert.equal(pulses.length, 2);
+    assert.equal(pulses[0].type, 'sine');
+
+    // Cooldown suppresses immediate repeat of same signal+regime
+    pulses.length = 0;
+    audio.playSignal('TAKE_PROFIT', 'BOOK_FLIP_EXIT');
+    assert.equal(pulses.length, 0);
+  } finally {
+    if (prevWindow === undefined) {
+      delete g.window;
+    } else {
+      g.window = prevWindow;
+    }
+  }
 });
 
 

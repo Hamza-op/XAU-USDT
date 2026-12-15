@@ -15,6 +15,9 @@ import {
   HistogramSeries,
 } from 'lightweight-charts';
 import {
+  ActiveSweep5m,
+  ActiveTradeCoach,
+  AlphaRegime,
   Candle,
   hasLiquidityOverlay,
   isGoldSymbol,
@@ -22,6 +25,7 @@ import {
   LiquidityTimeframe,
   MarketSymbol,
   RenderMode,
+  UpstreamLeadSignal,
 } from '../types/terminal';
 import {
   computeCandlePolarity,
@@ -36,6 +40,18 @@ import { Crosshair, Flame, Layers, Target } from 'lucide-react';
 
 export type ChartTimeframe = '1s' | '5s' | '15s' | '1m';
 
+export interface AlphaHudSnapshot {
+  multiBookScore?: number;
+  ofiCks3s?: number;
+  whaleCvd10s?: number;
+  wallEaterDirection?: 'LONG' | 'SHORT' | 'NEUTRAL';
+  basisZ30m?: number;
+  upstreamLead?: UpstreamLeadSignal;
+  alphaRegime?: AlphaRegime;
+  activeTradeCoach?: ActiveTradeCoach | null;
+  activeSweep5m?: ActiveSweep5m | null;
+}
+
 export interface ChartContainerRef {
   updateCurrentCandle: (candle: Candle) => void;
   pushLiveTick?: (timeMs: number, price: number, qty: number) => void;
@@ -48,6 +64,7 @@ export interface ChartContainerRef {
     preMove?: { direction: 'LONG' | 'SHORT' | 'NEUTRAL'; strength: number; reason: string },
     atr1m?: number
   ) => void;
+  updateAlphaHud?: (snapshot: AlphaHudSnapshot) => void;
   updatePriceLines: (currentPrice: number, delayedPrice: number) => void;
   updateLiquidity: (liquidity: LiquidityState, showLiquidity?: boolean) => void;
   setAllCandles: (candles: Candle[], forceFit?: boolean) => void;
@@ -86,6 +103,15 @@ const mutableVolumeUpdate = {
   time: 0 as unknown as Time,
   value: 0,
   color: 'rgba(0, 229, 153, 0.22)',
+};
+
+const mutablePendingTurboCandle: Candle = {
+  time: 0,
+  open: 0,
+  high: 0,
+  low: 0,
+  close: 0,
+  volume: 0,
 };
 
 export const ChartContainer = memo(
@@ -174,9 +200,22 @@ export const ChartContainer = memo(
       const erBadgeRef = useRef<HTMLSpanElement>(null);
       const syncBadgeRef = useRef<HTMLSpanElement>(null);
       const preMoveBadgeRef = useRef<HTMLSpanElement>(null);
+      const alphaHudRef = useRef<HTMLSpanElement>(null);
+      const mbBadgeRef = useRef<HTMLSpanElement>(null);
+      const whaleBadgeRef = useRef<HTMLSpanElement>(null);
+      const basisBadgeRef = useRef<HTMLSpanElement>(null);
+      const upstreamBadgeRef = useRef<HTMLSpanElement>(null);
+      const coachPillRef = useRef<HTMLSpanElement>(null);
+      const mobileCoachPillRef = useRef<HTMLDivElement>(null);
       const lastErTextRef = useRef<string>('');
       const lastSyncTextRef = useRef<string>('');
       const lastPreMoveTextRef = useRef<string>('');
+      const lastAlphaTextRef = useRef<string>('');
+      const lastMbTextRef = useRef<string>('');
+      const lastWhaleTextRef = useRef<string>('');
+      const lastBasisTextRef = useRef<string>('');
+      const lastUpstreamTextRef = useRef<string>('');
+      const lastCoachTextRef = useRef<string>('');
       const lastDirectTurboCommitMsRef = useRef<number>(0);
       const lastOhlcDomUpdateMsRef = useRef<number>(0);
       const atr1mRef = useRef<number>(1.0);
@@ -778,6 +817,12 @@ export const ChartContainer = memo(
       renderOverlayFnRef.current = renderLiquidityOverlayCanvas;
 
       const scheduleLiquidityCanvasDraw = (immediate: boolean = false) => {
+        if (!showLiquidityRef.current) {
+          if (!hasClearedCanvasRef.current) {
+            renderLiquidityOverlayCanvas();
+          }
+          return;
+        }
         if (immediate) {
           if (rafDrawIdRef.current !== null && typeof window !== 'undefined') {
             window.cancelAnimationFrame(rafDrawIdRef.current);
@@ -812,14 +857,14 @@ export const ChartContainer = memo(
         const tfSec = getTfSec(tf);
         const tfMs = tfSec * 1000;
         const ticks = liveTicksRef.current;
-        const bars: Candle[] = [];
+        const liveBars: Candle[] = [];
         for (let i = 0; i < ticks.length; i++) {
           const tk = ticks[i];
           const bucket = Math.floor(tk.t / tfMs) * tfSec;
-          const last = bars.length > 0 ? bars[bars.length - 1] : null;
+          const last = liveBars.length > 0 ? liveBars[liveBars.length - 1] : null;
           if (!last || bucket > last.time) {
             const open = last ? last.close : tk.p;
-            bars.push({
+            liveBars.push({
               time: bucket,
               open,
               high: open > tk.p ? open : tk.p,
@@ -834,10 +879,81 @@ export const ChartContainer = memo(
             last.volume += tk.q;
           }
         }
-        if (bars.length === 0 && latestCandleRef.current) {
+
+        // Pre-seed from recent 1M candles whenever live ticks have < 40 sub-bars so 1S/5S/15S is never empty
+        const oneMinCandles = allCandlesRef.current || [];
+        if (liveBars.length < 40 && oneMinCandles.length > 0) {
+          const seedBars: Candle[] = [];
+          const subCount = Math.max(1, Math.round(60 / tfSec));
+          const cutoffTime =
+            liveBars.length > 0
+              ? liveBars[0].time
+              : Math.floor(Date.now() / tfMs) * tfSec + tfSec;
+          const lookbackMins = tfSec === 1 ? 2 : tfSec === 5 ? 5 : 10;
+          const recent1m = oneMinCandles.slice(-lookbackMins);
+          const round2 = (v: number) => Math.round(v * 100) / 100;
+
+          for (let ci = 0; ci < recent1m.length; ci++) {
+            const c = recent1m[ci];
+            if (c.time >= cutoffTime) break;
+            const prevSeed = seedBars.length > 0 ? seedBars[seedBars.length - 1] : null;
+            let barOpen = prevSeed ? prevSeed.close : c.open;
+            const bodySpan = c.close - barOpen;
+            const activeSubCount = Math.max(
+              1,
+              Math.min(subCount, Math.floor((cutoffTime - c.time) / tfSec))
+            );
+            const volPerSub = c.volume / activeSubCount;
+            const bullBar = c.close >= barOpen;
+            const peak1 = bullBar ? c.low : c.high;
+            const peak2 = bullBar ? c.high : c.low;
+
+            for (let k = 0; k < activeSubCount; k++) {
+              const bucketTime = c.time + k * tfSec;
+              if (bucketTime >= cutoffTime) break;
+              const frac = (k + 1) / activeSubCount;
+              let subClose: number;
+              if (k === activeSubCount - 1) {
+                subClose = c.close;
+              } else if (!noWicksRef.current && activeSubCount >= 4) {
+                // Smooth realistic path visiting bar extremes before ending at c.close
+                const pathFrac =
+                  frac < 0.3
+                    ? ((peak1 - barOpen) * (frac / 0.3))
+                    : frac < 0.72
+                    ? ((peak1 - barOpen) + (peak2 - peak1) * ((frac - 0.3) / 0.42))
+                    : ((peak2 - barOpen) + (c.close - peak2) * ((frac - 0.72) / 0.28));
+                subClose = round2(barOpen + pathFrac);
+              } else {
+                subClose = round2(barOpen + bodySpan * frac);
+              }
+              const subOpen = seedBars.length > 0 ? seedBars[seedBars.length - 1].close : barOpen;
+              seedBars.push({
+                time: bucketTime,
+                open: subOpen,
+                high: subOpen > subClose ? subOpen : subClose,
+                low: subOpen < subClose ? subOpen : subClose,
+                close: subClose,
+                volume: volPerSub,
+              });
+              barOpen = subOpen;
+            }
+          }
+
+          if (seedBars.length > 0) {
+            if (liveBars.length > 0) {
+              liveBars[0].open = seedBars[seedBars.length - 1].close;
+              if (liveBars[0].open > liveBars[0].high) liveBars[0].high = liveBars[0].open;
+              if (liveBars[0].open < liveBars[0].low) liveBars[0].low = liveBars[0].open;
+            }
+            return [...seedBars, ...liveBars].slice(-240);
+          }
+        }
+
+        if (liveBars.length === 0 && latestCandleRef.current) {
           const seedPrice = latestCandleRef.current.close;
           const nowBucket = Math.floor(Date.now() / tfMs) * tfSec;
-          bars.push({
+          liveBars.push({
             time: nowBucket,
             open: seedPrice,
             high: seedPrice,
@@ -846,7 +962,7 @@ export const ChartContainer = memo(
             volume: 0,
           });
         }
-        return bars.slice(-240);
+        return liveBars.slice(-240);
       };
 
       const syncFullSeriesToChart = (preserveViewport: boolean = true) => {
@@ -1036,6 +1152,24 @@ export const ChartContainer = memo(
         if (bookPressureRef.current) {
           bookPressureRef.current.textContent = 'BID 50%';
         }
+        lastAlphaTextRef.current = '';
+        lastMbTextRef.current = '';
+        lastWhaleTextRef.current = '';
+        lastBasisTextRef.current = '';
+        lastUpstreamTextRef.current = '';
+        lastCoachTextRef.current = '';
+        if (alphaHudRef.current) {
+          alphaHudRef.current.textContent = isGoldSymbol(symbol) ? 'ALPHA: SCAN' : '';
+          alphaHudRef.current.className = isGoldSymbol(symbol)
+            ? 'hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-slate-300 font-bold text-[10px] tabular-nums'
+            : 'hidden';
+        }
+        if (mbBadgeRef.current) mbBadgeRef.current.textContent = 'MB --';
+        if (whaleBadgeRef.current) whaleBadgeRef.current.textContent = 'W10 $0k';
+        if (basisBadgeRef.current) basisBadgeRef.current.textContent = 'BZ 0.0σ';
+        if (upstreamBadgeRef.current) upstreamBadgeRef.current.textContent = 'UPSTREAM: SYNC';
+        if (coachPillRef.current) coachPillRef.current.className = 'hidden';
+        if (mobileCoachPillRef.current) mobileCoachPillRef.current.className = 'hidden';
       }, [symbol]);
 
       useEffect(() => {
@@ -1144,7 +1278,8 @@ export const ChartContainer = memo(
           const clamped = Math.max(0, Math.min(100, Math.round(bidImbalancePct)));
           if (bookGaugeFillRef.current && now - lastGaugeUpdateMsRef.current >= 16) {
             lastGaugeUpdateMsRef.current = now;
-            bookGaugeFillRef.current.style.width = `${clamped}%`;
+            const scale = Math.max(0.02, Math.min(1, clamped / 100));
+            bookGaugeFillRef.current.style.transform = `scaleX(${scale.toFixed(3)})`;
             bookGaugeFillRef.current.style.backgroundColor =
               clamped >= 62
                 ? '#00FFAD'
@@ -1246,7 +1381,186 @@ export const ChartContainer = memo(
             }
           }
         },
+        updateAlphaHud: (snap: AlphaHudSnapshot) => {
+          const mb = Math.round(snap.multiBookScore ?? 0);
+          const ofi3s = Math.round(snap.ofiCks3s ?? 0);
+          const whale10 = snap.whaleCvd10s ?? 0;
+          const wallDir = snap.wallEaterDirection ?? 'NEUTRAL';
+          const bz = snap.basisZ30m ?? 0;
+          const ul = snap.upstreamLead;
+          const regime = snap.alphaRegime ?? 'NEUTRAL';
+          const coach = snap.activeTradeCoach ?? null;
+
+          if (alphaHudRef.current) {
+            let alphaText = `MB ${mb >= 0 ? '+' : ''}${mb} · OFI ${ofi3s >= 0 ? '+' : ''}${ofi3s}`;
+            let alphaCls =
+              'hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-slate-300 font-bold text-[10px] tabular-nums';
+
+            if (regime === 'BOOK_FLIP_EXIT' || regime === 'TRAIL_EXIT') {
+              alphaText = regime === 'BOOK_FLIP_EXIT' ? 'BOOK FLIP EXIT' : 'TRAIL EXIT';
+              alphaCls =
+                'hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-amber-500/25 border border-amber-400/70 text-amber-300 font-extrabold text-[10px] tabular-nums';
+            } else if (regime === 'UPSTREAM_LEAD' || (ul && ul.direction !== 'NEUTRAL')) {
+              const dir = ul?.direction === 'SHORT' ? '▼' : '▲';
+              const ven = (ul?.venue || 'UPSTREAM').slice(0, 3).toUpperCase();
+              const div = ul ? ` ${ul.divUsd >= 0 ? '+' : '-'}$${Math.abs(ul.divUsd).toFixed(2)}` : '';
+              alphaText = `UPSTREAM ${dir} ${ven}${div}`;
+              alphaCls =
+                ul?.direction === 'SHORT'
+                  ? 'hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-rose-500/25 border border-rose-400/60 text-[#FF2A55] font-extrabold text-[10px] tabular-nums'
+                  : 'hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-cyan-500/25 border border-cyan-400/60 text-cyan-300 font-extrabold text-[10px] tabular-nums';
+            } else if (regime === 'SWEEP_REVERSAL') {
+              const dir = snap.activeSweep5m?.direction === 'SHORT' ? '▼' : '▲';
+              alphaText = `5M SWEEP REJ ${dir}`;
+              alphaCls =
+                snap.activeSweep5m?.direction === 'SHORT'
+                  ? 'hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/50 text-[#FF2A55] font-extrabold text-[10px] tabular-nums'
+                  : 'hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/50 text-[#00E599] font-extrabold text-[10px] tabular-nums';
+            } else if (regime === 'BLOWOFF_FADE') {
+              alphaText = `BLOWOFF FADE`;
+              alphaCls =
+                'hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-300 font-extrabold text-[10px] tabular-nums';
+            } else if (regime === 'BOOK_PRESSURE') {
+              alphaText = `BOOK ${mb >= 0 ? '▲' : '▼'} ${mb >= 0 ? '+' : ''}${mb}`;
+              alphaCls =
+                mb >= 0
+                  ? 'hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/50 text-[#00E599] font-extrabold text-[10px] tabular-nums'
+                  : 'hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/50 text-[#FF2A55] font-extrabold text-[10px] tabular-nums';
+            } else if (regime === 'WHALE_BREAKOUT') {
+              alphaText = `WHALE ${whale10 >= 0 ? '+' : '-'}$${Math.round(Math.abs(whale10) / 1000)}k`;
+              alphaCls =
+                whale10 >= 0
+                  ? 'hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/50 text-[#00E599] font-extrabold text-[10px] tabular-nums'
+                  : 'hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/50 text-[#FF2A55] font-extrabold text-[10px] tabular-nums';
+            } else if (regime === 'WALL_EATER') {
+              alphaText = `WALL EATER ${wallDir === 'SHORT' ? '▼' : '▲'}`;
+              alphaCls =
+                wallDir === 'SHORT'
+                  ? 'hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/50 text-[#FF2A55] font-extrabold text-[10px] tabular-nums'
+                  : 'hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/50 text-[#00E599] font-extrabold text-[10px] tabular-nums';
+            } else if (Math.abs(mb) >= 40) {
+              alphaCls =
+                mb > 0
+                  ? 'hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/35 text-[#00E599] font-bold text-[10px] tabular-nums'
+                  : 'hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-rose-500/15 border border-rose-400/35 text-[#FF2A55] font-bold text-[10px] tabular-nums';
+            }
+
+            const alphaKey = `${alphaText}|${alphaCls}`;
+            if (alphaKey !== lastAlphaTextRef.current) {
+              lastAlphaTextRef.current = alphaKey;
+              alphaHudRef.current.textContent = alphaText;
+              alphaHudRef.current.className = alphaCls;
+            }
+          }
+
+          if (mbBadgeRef.current) {
+            const mbTxt = `MB ${mb >= 0 ? '+' : ''}${mb}`;
+            const mbKey = `${mbTxt}|${mb >= 45 ? 1 : mb <= -45 ? -1 : 0}`;
+            if (mbKey !== lastMbTextRef.current) {
+              lastMbTextRef.current = mbKey;
+              mbBadgeRef.current.textContent = mbTxt;
+              mbBadgeRef.current.className =
+                mb >= 45
+                  ? 'px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/45 text-[#00E599] font-extrabold tabular-nums'
+                  : mb <= -45
+                  ? 'px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/45 text-[#FF2A55] font-extrabold tabular-nums'
+                  : 'px-1.5 py-0.5 rounded bg-[#0A0E17]/85 border border-white/10 text-slate-300 font-bold tabular-nums';
+            }
+          }
+
+          if (whaleBadgeRef.current) {
+            const wK = Math.round(Math.abs(whale10) / 1000);
+            const wallTag = wallDir !== 'NEUTRAL' ? ` · WALL ${wallDir === 'LONG' ? '▲' : '▼'}` : '';
+            const wTxt = `W10 ${whale10 >= 0 ? '+' : '-'}$${wK}k${wallTag}`;
+            const wState = whale10 >= 75000 ? 2 : whale10 <= -75000 ? -2 : wallDir !== 'NEUTRAL' ? 1 : 0;
+            const wKey = `${wTxt}|${wState}`;
+            if (wKey !== lastWhaleTextRef.current) {
+              lastWhaleTextRef.current = wKey;
+              whaleBadgeRef.current.textContent = wTxt;
+              whaleBadgeRef.current.className =
+                whale10 >= 75000 || wallDir === 'LONG'
+                  ? 'px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/45 text-[#00E599] font-extrabold tabular-nums'
+                  : whale10 <= -75000 || wallDir === 'SHORT'
+                  ? 'px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/45 text-[#FF2A55] font-extrabold tabular-nums'
+                  : 'px-1.5 py-0.5 rounded bg-[#0A0E17]/85 border border-white/10 text-slate-300 font-bold tabular-nums';
+            }
+          }
+
+          if (basisBadgeRef.current) {
+            const bzTxt = `BZ ${bz >= 0 ? '+' : ''}${bz.toFixed(1)}σ`;
+            const bzHot = Math.abs(bz) >= 1.2 ? (bz > 0 ? 1 : -1) : 0;
+            const bzKey = `${bzTxt}|${bzHot}`;
+            if (bzKey !== lastBasisTextRef.current) {
+              lastBasisTextRef.current = bzKey;
+              basisBadgeRef.current.textContent = bzTxt;
+              basisBadgeRef.current.className =
+                bzHot !== 0
+                  ? 'px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/45 text-amber-300 font-extrabold tabular-nums'
+                  : 'px-1.5 py-0.5 rounded bg-[#0A0E17]/85 border border-white/10 text-slate-400 font-bold tabular-nums';
+            }
+          }
+
+          if (upstreamBadgeRef.current) {
+            const hasUl = ul && ul.direction !== 'NEUTRAL';
+            const uTxt = hasUl
+              ? `UP ${ul.venue.toUpperCase()} ${ul.divUsd >= 0 ? '+' : '-'}$${Math.abs(ul.divUsd).toFixed(2)}`
+              : 'UPSTREAM: LIVE';
+            const uState = hasUl ? ul.direction : 'NEUTRAL';
+            const uKey = `${uTxt}|${uState}`;
+            if (uKey !== lastUpstreamTextRef.current) {
+              lastUpstreamTextRef.current = uKey;
+              upstreamBadgeRef.current.textContent = uTxt;
+              upstreamBadgeRef.current.className =
+                uState === 'LONG'
+                  ? 'px-1.5 py-0.5 rounded bg-cyan-500/20 border border-cyan-400/50 text-cyan-300 font-extrabold tabular-nums'
+                  : uState === 'SHORT'
+                  ? 'px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/50 text-[#FF2A55] font-extrabold tabular-nums'
+                  : 'px-1.5 py-0.5 rounded bg-[#0A0E17]/85 border border-white/10 text-slate-400 font-bold tabular-nums';
+            }
+          }
+
+          if (coachPillRef.current || mobileCoachPillRef.current) {
+            if (!coach) {
+              if (lastCoachTextRef.current !== 'HIDDEN') {
+                lastCoachTextRef.current = 'HIDDEN';
+                if (coachPillRef.current) coachPillRef.current.className = 'hidden';
+                if (mobileCoachPillRef.current) mobileCoachPillRef.current.className = 'hidden';
+              }
+            } else {
+              const pnlSign = coach.pnlUsd >= 0 ? '+' : '-';
+              const action = coach.shouldExit ? 'EXIT NOW' : 'HOLD';
+              const cTxt = `${coach.direction} · ${pnlSign}$${Math.abs(coach.pnlUsd).toFixed(2)} · ${action} (${coach.ageSec.toFixed(0)}s)`;
+              const cKey = `${cTxt}|${coach.shouldExit ? 1 : 0}|${coach.pnlUsd >= 0 ? 1 : -1}`;
+              if (cKey !== lastCoachTextRef.current) {
+                lastCoachTextRef.current = cKey;
+                const desktopCls = coach.shouldExit
+                  ? 'px-2 py-0.5 rounded bg-amber-500 text-black font-extrabold text-[10px] tabular-nums shadow-[0_0_12px_rgba(245,158,11,0.65)]'
+                  : coach.pnlUsd >= 0
+                  ? 'px-2 py-0.5 rounded bg-emerald-950/90 border border-[#00E599]/60 text-[#00E599] font-extrabold text-[10px] tabular-nums'
+                  : 'px-2 py-0.5 rounded bg-rose-950/90 border border-[#FF2A55]/60 text-[#FF2A55] font-extrabold text-[10px] tabular-nums';
+                const mobileCls = coach.shouldExit
+                  ? 'sm:hidden absolute top-11 left-2 z-20 px-2 py-0.5 rounded bg-amber-500 text-black font-mono font-extrabold text-[10px] tabular-nums shadow-lg pointer-events-none'
+                  : coach.pnlUsd >= 0
+                  ? 'sm:hidden absolute top-11 left-2 z-20 px-2 py-0.5 rounded bg-emerald-950/90 border border-[#00E599]/60 text-[#00E599] font-mono font-extrabold text-[10px] tabular-nums pointer-events-none'
+                  : 'sm:hidden absolute top-11 left-2 z-20 px-2 py-0.5 rounded bg-rose-950/90 border border-[#FF2A55]/60 text-[#FF2A55] font-mono font-extrabold text-[10px] tabular-nums pointer-events-none';
+                if (coachPillRef.current) {
+                  coachPillRef.current.textContent = cTxt;
+                  coachPillRef.current.className = desktopCls;
+                }
+                if (mobileCoachPillRef.current) {
+                  mobileCoachPillRef.current.textContent = cTxt;
+                  mobileCoachPillRef.current.className = mobileCls;
+                }
+              }
+            }
+          }
+        },
         updateLiquidity: (liquidity: LiquidityState, visible: boolean = true) => {
+          if (!visible && lastLiquidityHashRef.current === 'hidden') {
+            activeLiquidityRef.current = liquidity;
+            showLiquidityRef.current = false;
+            return;
+          }
           activeLiquidityRef.current = liquidity;
           showLiquidityRef.current = visible;
 
@@ -1576,6 +1890,7 @@ export const ChartContainer = memo(
         // guaranteeing 0-frame lag during wheel zoom, pinch zoom, pan, Y-axis vertical drag, resize, and auto-scale.
         const syncRenderer: IPrimitivePaneRenderer = {
           draw: () => {
+            if (!showLiquidityRef.current && hasClearedCanvasRef.current) return;
             renderOverlayFnRef.current?.();
           },
         };
@@ -1615,7 +1930,9 @@ export const ChartContainer = memo(
         }
 
         chart.timeScale().subscribeVisibleLogicalRangeChange(() => {
-          primitiveRequestUpdateRef.current?.();
+          if (showLiquidityRef.current) {
+            primitiveRequestUpdateRef.current?.();
+          }
           if (jumpLiveBtnRef.current) {
             const pos = chart.timeScale().scrollPosition();
             const isAway = pos < -3 || pos > 22;
@@ -1794,7 +2111,7 @@ export const ChartContainer = memo(
               volumeSeriesRef.current.update(mutableVolumeUpdate);
             }
 
-            if (extremeChanged) {
+            if (extremeChanged && showLiquidityRef.current) {
               primitiveRequestUpdateRef.current?.();
             }
           } catch {
@@ -1937,13 +2254,11 @@ export const ChartContainer = memo(
           if (turboFrameRafIdRef.current !== null || typeof window === 'undefined') return;
           turboFrameRafIdRef.current = window.requestAnimationFrame(() => {
             turboFrameRafIdRef.current = null;
+            turboFrameLockedRef.current = false;
             const pending = turboPendingCandleRef.current;
             turboPendingCandleRef.current = null;
             if (pending) {
               commitTurboCandleNow(pending, pending.time !== lastRenderedTimeRef.current);
-              scheduleTurboFrameUnlock();
-            } else {
-              turboFrameLockedRef.current = false;
             }
           });
         };
@@ -2018,7 +2333,13 @@ export const ChartContainer = memo(
               commitTurboCandleNow(c, isNewBar);
               scheduleTurboFrameUnlock();
             } else {
-              turboPendingCandleRef.current = { ...c };
+              mutablePendingTurboCandle.time = c.time;
+              mutablePendingTurboCandle.open = c.open;
+              mutablePendingTurboCandle.high = c.high;
+              mutablePendingTurboCandle.low = c.low;
+              mutablePendingTurboCandle.close = c.close;
+              mutablePendingTurboCandle.volume = c.volume;
+              turboPendingCandleRef.current = mutablePendingTurboCandle;
               scheduleTurboFrameUnlock();
             }
             return;
@@ -2110,7 +2431,7 @@ export const ChartContainer = memo(
           data-testid="chart-viewport"
           className="relative w-full h-full flex flex-col bg-[#06080D] overflow-hidden select-none"
         >
-          {/* 0ms Direct-DOM L1+L5 Live Order-Book Pressure Strip (shows bid/ask sweep before price breaks) */}
+          {/* 0ms Direct-DOM MultiBook/L1+L5+L20 GPU-Composited Order-Book Pressure Strip */}
           <div
             aria-hidden="true"
             className="w-full h-[3px] bg-rose-500/35 shrink-0 overflow-hidden z-20"
@@ -2118,15 +2439,21 @@ export const ChartContainer = memo(
           >
             <div
               ref={bookGaugeFillRef}
-              className="h-full transition-[width] duration-75 ease-out"
-              style={{ width: '50%', backgroundColor: 'rgba(148, 163, 184, 0.55)' }}
+              className="w-full h-full will-change-transform transition-transform duration-75 ease-out"
+              style={{
+                transform: 'scaleX(0.5)',
+                transformOrigin: 'left center',
+                backgroundColor: 'rgba(148, 163, 184, 0.55)',
+              }}
             />
           </div>
 
+          {/* Stacked Top-Left Overlay Bars (OHLCV + 0ms Alpha Micro-HUD + Optional Liquidity HUD — zero overlap) */}
+          <div className="absolute top-2.5 left-2.5 right-2 sm:right-20 z-20 flex flex-col items-start gap-1.5 pointer-events-none">
           {/* Minimal Zero-Overhead Live Candle OHLCV Overlay + Ultra-Fast 1S/5S/15S/1M Switcher */}
           <div
             data-testid="chart-ohlc-bar"
-            className="absolute top-2.5 left-2.5 z-20 hidden sm:flex items-center gap-2 bg-[#0A0E17]/85 border border-white/10 rounded-md px-2 py-1 font-mono text-[11px] text-slate-400 pointer-events-none"
+            className="hidden sm:flex flex-wrap items-center gap-2 bg-[#0A0E17]/85 border border-white/10 rounded-md px-2 py-1 font-mono text-[11px] text-slate-400 pointer-events-none"
           >
             <span
               className={`font-extrabold tracking-wider ${
@@ -2208,6 +2535,17 @@ export const ChartContainer = memo(
               data-testid="chart-premove-badge"
               className="hidden"
             />
+            <span
+              ref={alphaHudRef}
+              data-testid="chart-alpha-hud"
+              className={
+                isGoldSymbol(symbol)
+                  ? 'hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-slate-300 font-bold text-[10px] tabular-nums'
+                  : 'hidden'
+              }
+            >
+              {isGoldSymbol(symbol) ? 'ALPHA: SCAN' : ''}
+            </span>
             {onToggleRenderMode && (
               <button
                 type="button"
@@ -2272,68 +2610,53 @@ export const ChartContainer = memo(
             </button>
           </div>
 
-          {/* Mobile Compact Chart Controls (Timeframe + No-Wicks + Free Move) */}
-          <div className="sm:hidden absolute top-2.5 left-2 z-20 flex items-center gap-1">
-            <div className="flex items-center bg-[#0A0E17]/90 border border-white/15 rounded p-0.5 gap-0.5">
-              {(['1s', '5s', '15s', '1m'] as const).map((tf) => (
-                <button
-                  key={tf}
-                  type="button"
-                  onClick={() => handleSelectChartTf(tf)}
-                  className={`px-1.5 py-0.5 rounded font-mono text-[9.5px] font-extrabold uppercase ${
-                    chartTf === tf ? 'bg-[#FACC15] text-black' : 'text-slate-300'
-                  }`}
-                >
-                  {tf}
-                </button>
-              ))}
+          {/* 0ms Direct-DOM Live Gold Quant Microstructure & Active Trade Coach Strip */}
+          {isGoldSymbol(symbol) && (
+            <div
+              data-testid="chart-quant-strip"
+              className="hidden sm:flex flex-wrap items-center gap-1.5 font-mono text-[10px] pointer-events-none"
+            >
+              <span
+                ref={mbBadgeRef}
+                data-testid="chart-multibook-badge"
+                className="px-1.5 py-0.5 rounded bg-[#0A0E17]/85 border border-white/10 text-slate-300 font-bold tabular-nums"
+              >
+                MB --
+              </span>
+              <span
+                ref={whaleBadgeRef}
+                data-testid="chart-whale-badge"
+                className="px-1.5 py-0.5 rounded bg-[#0A0E17]/85 border border-white/10 text-slate-300 font-bold tabular-nums"
+              >
+                W10 $0k
+              </span>
+              <span
+                ref={basisBadgeRef}
+                data-testid="chart-basis-badge"
+                className="px-1.5 py-0.5 rounded bg-[#0A0E17]/85 border border-white/10 text-slate-400 font-bold tabular-nums"
+              >
+                BZ 0.0σ
+              </span>
+              <span
+                ref={upstreamBadgeRef}
+                data-testid="chart-upstream-badge"
+                className="px-1.5 py-0.5 rounded bg-[#0A0E17]/85 border border-white/10 text-slate-400 font-bold tabular-nums"
+              >
+                UPSTREAM: SYNC
+              </span>
+              <span
+                ref={coachPillRef}
+                data-testid="chart-trade-coach-pill"
+                className="hidden"
+              />
             </div>
-            <button
-              type="button"
-              data-testid="toggle-no-wicks-mobile-btn"
-              onClick={handleToggleNoWicks}
-              aria-pressed={noWicks}
-              className={`px-2 py-0.5 rounded border font-mono text-[10px] font-extrabold tracking-wide backdrop-blur-sm transition-colors ${
-                noWicks
-                  ? 'bg-[#0A0E17]/90 border-emerald-400/50 text-emerald-300'
-                  : 'bg-[#0A0E17]/90 border-white/15 text-slate-300'
-              }`}
-            >
-              {noWicks ? 'NO WICKS: ON' : 'WICKS'}
-            </button>
-            <button
-              type="button"
-              data-testid="toggle-free-y-mobile-btn"
-              onClick={handleToggleFreeY}
-              aria-pressed={freeYScale}
-              className={`px-2 py-0.5 rounded border font-mono text-[10px] font-extrabold tracking-wide backdrop-blur-sm transition-colors ${
-                freeYScale
-                  ? 'bg-[#0A0E17]/90 border-cyan-400/50 text-cyan-300'
-                  : 'bg-[#0A0E17]/90 border-white/15 text-slate-300'
-              }`}
-            >
-              {freeYScale ? 'FREE MOVE' : 'AUTO Y'}
-            </button>
-          </div>
-
-          {/* Non-Intrusive Jump-to-Live Pill (Only shown when user scrolled away from live candle) */}
-          <button
-            ref={jumpLiveBtnRef}
-            type="button"
-            data-testid="jump-live-btn"
-            onClick={handleJumpToLive}
-            style={{ display: 'none' }}
-            title="Jump back to live candle (keeps your current zoom)"
-            className="absolute bottom-9 right-18 z-20 items-center gap-1 px-2.5 py-1 rounded-md bg-[#0A0E17]/95 border border-cyan-400/40 text-cyan-300 hover:bg-cyan-500/20 font-mono text-[10px] font-extrabold tracking-wider shadow-lg cursor-pointer transition-colors"
-          >
-            <span>LIVE ⟫</span>
-          </button>
+          )}
 
           {/* Higher-Timeframe (1D, 1H, 15M, 5M) Gold Thermal Liquidity Heatmap & Sniper Entry HUD (GOLD XAU/USD ONLY) */}
           {hasLiquidityOverlay(symbol) && (
             <div
               data-testid="chart-liquidity-hud"
-              className="absolute top-2 sm:top-[34px] left-2 sm:left-2.5 right-2 sm:right-20 z-20 flex flex-wrap items-center gap-1.5 font-mono text-[10px] sm:text-[11px] pointer-events-none"
+              className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] sm:text-[11px] pointer-events-none"
             >
               <div className="flex flex-wrap sm:flex-nowrap items-center gap-1 sm:gap-1.5 bg-[#080B11]/90 backdrop-blur-sm border border-yellow-400/30 rounded-md px-1.5 sm:px-2 py-0.5 sm:py-1 text-slate-300 shadow-lg pointer-events-auto max-w-full">
                 <button
@@ -2546,6 +2869,67 @@ export const ChartContainer = memo(
               )}
             </div>
           )}
+          </div>
+
+          {/* Mobile Compact Chart Controls (Timeframe + No-Wicks + Free Move) */}
+          <div className="sm:hidden absolute top-2.5 left-2 z-20 flex items-center gap-1">
+            <div className="flex items-center bg-[#0A0E17]/90 border border-white/15 rounded p-0.5 gap-0.5">
+              {(['1s', '5s', '15s', '1m'] as const).map((tf) => (
+                <button
+                  key={tf}
+                  type="button"
+                  onClick={() => handleSelectChartTf(tf)}
+                  className={`px-1.5 py-0.5 rounded font-mono text-[9.5px] font-extrabold uppercase ${
+                    chartTf === tf ? 'bg-[#FACC15] text-black' : 'text-slate-300'
+                  }`}
+                >
+                  {tf}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              data-testid="toggle-no-wicks-mobile-btn"
+              onClick={handleToggleNoWicks}
+              aria-pressed={noWicks}
+              className={`px-2 py-0.5 rounded border font-mono text-[10px] font-extrabold tracking-wide backdrop-blur-sm transition-colors ${
+                noWicks
+                  ? 'bg-[#0A0E17]/90 border-emerald-400/50 text-emerald-300'
+                  : 'bg-[#0A0E17]/90 border-white/15 text-slate-300'
+              }`}
+            >
+              {noWicks ? 'NO WICKS: ON' : 'WICKS'}
+            </button>
+            <button
+              type="button"
+              data-testid="toggle-free-y-mobile-btn"
+              onClick={handleToggleFreeY}
+              aria-pressed={freeYScale}
+              className={`px-2 py-0.5 rounded border font-mono text-[10px] font-extrabold tracking-wide backdrop-blur-sm transition-colors ${
+                freeYScale
+                  ? 'bg-[#0A0E17]/90 border-cyan-400/50 text-cyan-300'
+                  : 'bg-[#0A0E17]/90 border-white/15 text-slate-300'
+              }`}
+            >
+              {freeYScale ? 'FREE MOVE' : 'AUTO Y'}
+            </button>
+          </div>
+
+          {/* Mobile 0ms Active Trade Coach Pill */}
+          <div ref={mobileCoachPillRef} className="hidden" />
+
+          {/* Non-Intrusive Jump-to-Live Pill (Only shown when user scrolled away from live candle) */}
+          <button
+            ref={jumpLiveBtnRef}
+            type="button"
+            data-testid="jump-live-btn"
+            onClick={handleJumpToLive}
+            style={{ display: 'none' }}
+            title="Jump back to live candle (keeps your current zoom)"
+            className="absolute bottom-9 right-18 z-20 items-center gap-1 px-2.5 py-1 rounded-md bg-[#0A0E17]/95 border border-cyan-400/40 text-cyan-300 hover:bg-cyan-500/20 font-mono text-[10px] font-extrabold tracking-wider shadow-lg cursor-pointer transition-colors"
+          >
+            <span>LIVE ⟫</span>
+          </button>
 
           {/* Synchronized 2D Canvas Overlay for Crisp HTF Yellow Liquidity Rays (mounted only when enabled) */}
           {hasLiquidityOverlay(symbol) && (

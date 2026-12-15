@@ -1,5 +1,7 @@
 import { forwardRef, memo, useImperativeHandle, useRef } from 'react';
 import {
+  ActiveTradeCoach,
+  AlphaRegime,
   hasLiquidityOverlay,
   isGoldSymbol,
   MarketSymbol,
@@ -24,6 +26,30 @@ export interface UnifiedHeaderRef {
   updateInstantReadout: (price: number, gap: number, latencyMs: number) => void;
   updateCountdown: (candleCountdownSec: number, closingSide: 'bull' | 'bear' | 'neutral') => void;
   updateEdgeTelemetry?: (edgeUsd: number, activePeers: number, totalPeers: number, isDivergence: boolean) => void;
+  updateTradeCoach?: (coach: ActiveTradeCoach | null) => void;
+}
+
+function formatRegimeBadge(regime?: AlphaRegime): string | null {
+  switch (regime) {
+    case 'UPSTREAM_LEAD':
+      return 'UPSTREAM LEAD';
+    case 'BOOK_PRESSURE':
+      return 'BOOK PRESSURE';
+    case 'WHALE_BREAKOUT':
+      return 'WHALE BREAKOUT';
+    case 'WALL_EATER':
+      return 'WALL EATER';
+    case 'SWEEP_REVERSAL':
+      return '5M SWEEP REJ';
+    case 'BLOWOFF_FADE':
+      return 'BLOWOFF FADE';
+    case 'BOOK_FLIP_EXIT':
+      return 'BOOK FLIP EXIT';
+    case 'TRAIL_EXIT':
+      return 'TRAIL EXIT';
+    default:
+      return null;
+  }
 }
 
 interface UnifiedHeaderProps {
@@ -80,6 +106,8 @@ export const UnifiedHeader = memo(
       const gapSpanRef = useRef<HTMLSpanElement>(null);
       const edgeSpanRef = useRef<HTMLSpanElement>(null);
       const latencySpanRef = useRef<HTMLSpanElement>(null);
+      const coachActiveSpanRef = useRef<HTMLSpanElement>(null);
+      const neutralCoachSpanRef = useRef<HTMLSpanElement>(null);
       const countdownWrapRef = useRef<HTMLDivElement>(null);
       const countdownTextRef = useRef<HTMLSpanElement>(null);
       const closingSideRef = useRef<HTMLSpanElement>(null);
@@ -90,7 +118,9 @@ export const UnifiedHeader = memo(
       const lastGapStrRef = useRef<string>('');
       const lastGapSignRef = useRef<number>(99);
       const lastLatencyRef = useRef<number>(-1);
+      const lastLatencyTierRef = useRef<number>(-1);
       const lastClosingUiRef = useRef<boolean>(false);
+      const lastCoachStrRef = useRef<string>('');
 
       if (currentPrice > 0 && liveFastPriceRef.current === 0) {
         liveFastPriceRef.current = currentPrice;
@@ -126,10 +156,20 @@ export const UnifiedHeader = memo(
             }
           }
           if (latencyMs > 0) {
-            liveFastLatencyRef.current = latencyMs;
-            if (latencySpanRef.current && latencyMs !== lastLatencyRef.current) {
-              lastLatencyRef.current = latencyMs;
-              latencySpanRef.current.textContent = `${latencyMs}ms`;
+            const roundedLat = Math.round(latencyMs);
+            liveFastLatencyRef.current = roundedLat;
+            if (latencySpanRef.current) {
+              if (roundedLat !== lastLatencyRef.current) {
+                lastLatencyRef.current = roundedLat;
+                latencySpanRef.current.textContent = `${roundedLat}ms`;
+              }
+              const tier = roundedLat <= 95 ? 0 : roundedLat <= 160 ? 1 : 2;
+              if (tier !== lastLatencyTierRef.current) {
+                lastLatencyTierRef.current = tier;
+                latencySpanRef.current.className = `font-bold tabular-nums ${
+                  tier === 0 ? 'text-[#10B981]' : tier === 1 ? 'text-cyan-300' : 'text-amber-300'
+                }`;
+              }
             }
           }
         },
@@ -174,9 +214,41 @@ export const UnifiedHeader = memo(
               : 'text-[10px] text-slate-400 tabular-nums';
           }
         },
+        updateTradeCoach: (coach: ActiveTradeCoach | null) => {
+          if (!coach) {
+            if (lastCoachStrRef.current !== 'HIDDEN') {
+              lastCoachStrRef.current = 'HIDDEN';
+              if (coachActiveSpanRef.current) coachActiveSpanRef.current.textContent = '';
+              if (neutralCoachSpanRef.current) neutralCoachSpanRef.current.className = 'hidden';
+            }
+            return;
+          }
+          const pnlSign = coach.pnlUsd >= 0 ? '+' : '-';
+          const pnlTxt = `${pnlSign}$${Math.abs(coach.pnlUsd).toFixed(2)}`;
+          const activeTxt = ` · ${pnlTxt}`;
+          const neutralTxt = `${coach.direction} ${pnlTxt} ${coach.shouldExit ? 'EXIT' : 'HOLD'}`;
+          const key = `${neutralTxt}|${coach.shouldExit ? 1 : 0}|${coach.pnlUsd >= 0 ? 1 : -1}`;
+          if (key === lastCoachStrRef.current) return;
+          lastCoachStrRef.current = key;
+          if (coachActiveSpanRef.current) {
+            coachActiveSpanRef.current.textContent = activeTxt;
+          }
+          if (neutralCoachSpanRef.current) {
+            neutralCoachSpanRef.current.textContent = neutralTxt;
+            neutralCoachSpanRef.current.className = coach.shouldExit
+              ? 'px-1.5 py-0.5 rounded bg-amber-500 text-black font-extrabold text-[10px] tabular-nums'
+              : coach.pnlUsd >= 0
+              ? 'px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/50 text-[#00E599] font-extrabold text-[10px] tabular-nums'
+              : 'px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/50 text-[#FF2A55] font-extrabold text-[10px] tabular-nums';
+          }
+        },
       }));
 
-      const { type, unpricedGap, isFakeoutRisk } = signalState;
+      const { type, unpricedGap, regime, exitReason, activeTradeCoach } = signalState;
+      const regimeBadge = formatRegimeBadge(regime);
+      const coachPnlText = activeTradeCoach
+        ? ` · ${activeTradeCoach.pnlUsd >= 0 ? '+' : '-'}$${Math.abs(activeTradeCoach.pnlUsd).toFixed(2)}`
+        : '';
       const isClosing = candleCountdownSec <= 5.0;
       const formattedSec = isClosing
         ? candleCountdownSec.toFixed(1).padStart(4, '0')
@@ -312,10 +384,18 @@ export const UnifiedHeader = memo(
               className="flex items-center gap-2 px-3 py-1 rounded-md bg-[#10B981] text-black font-extrabold text-xs tracking-wider shadow-[0_0_16px_rgba(16,185,129,0.7)] whitespace-nowrap shrink-0"
             >
               <TrendingUp className="w-4 h-4 stroke-[3]" />
+              {regimeBadge && (
+                <span className="px-1.5 py-0.5 rounded bg-black/85 text-[#00E599] text-[10px] font-black tracking-wider">
+                  {regimeBadge}
+                </span>
+              )}
               <span>
                 CLICK LONG NOW {formattedGap}
                 {signalState.convictionScore ? ` · ${signalState.convictionScore}%` : ''}
                 {signalState.activePeerVenues ? ` · ${signalState.confirmingVenues ?? 0}/${signalState.activePeerVenues}` : ''}
+                <span ref={coachActiveSpanRef} className="tabular-nums">
+                  {coachPnlText}
+                </span>
               </span>
             </div>
           ) : isShort ? (
@@ -324,10 +404,18 @@ export const UnifiedHeader = memo(
               className="flex items-center gap-2 px-3 py-1 rounded-md bg-[#F43F5E] text-white font-extrabold text-xs tracking-wider shadow-[0_0_16px_rgba(244,63,94,0.7)] whitespace-nowrap shrink-0"
             >
               <TrendingDown className="w-4 h-4 stroke-[3]" />
+              {regimeBadge && (
+                <span className="px-1.5 py-0.5 rounded bg-black/75 text-rose-200 text-[10px] font-black tracking-wider">
+                  {regimeBadge}
+                </span>
+              )}
               <span>
                 CLICK SHORT NOW {formattedGap}
                 {signalState.convictionScore ? ` · ${signalState.convictionScore}%` : ''}
                 {signalState.activePeerVenues ? ` · ${signalState.confirmingVenues ?? 0}/${signalState.activePeerVenues}` : ''}
+                <span ref={coachActiveSpanRef} className="tabular-nums">
+                  {coachPnlText}
+                </span>
               </span>
             </div>
           ) : isTakeProfit ? (
@@ -336,7 +424,17 @@ export const UnifiedHeader = memo(
               className="flex items-center gap-2 px-3 py-1 rounded-md bg-[#F59E0B] text-black font-extrabold text-xs tracking-wider shadow-[0_0_16px_rgba(245,158,11,0.7)] whitespace-nowrap shrink-0"
             >
               <AlertTriangle className="w-4 h-4 stroke-[3]" />
-              <span>MOMENTUM DYING — TAKE PROFIT</span>
+              <span>
+                {regime === 'BOOK_FLIP_EXIT'
+                  ? 'BOOK FLIP EXIT'
+                  : regime === 'TRAIL_EXIT'
+                  ? 'TRAIL EXIT'
+                  : 'MOMENTUM DYING — TAKE PROFIT'}
+                {activeTradeCoach
+                  ? ` · ${activeTradeCoach.pnlUsd >= 0 ? '+' : '-'}$${Math.abs(activeTradeCoach.pnlUsd).toFixed(2)}`
+                  : ''}
+                {exitReason ? ` · ${exitReason}` : ''}
+              </span>
             </div>
           ) : isFakeout ? (
             <div
@@ -371,6 +469,22 @@ export const UnifiedHeader = memo(
               <span ref={edgeSpanRef} className="text-[10px] text-slate-400 tabular-nums">
                 ±${isGold ? config.gapThreshold.toFixed(1) : config.gapThreshold.toFixed(0)}
               </span>
+              <span
+                ref={neutralCoachSpanRef}
+                className={
+                  activeTradeCoach
+                    ? activeTradeCoach.shouldExit
+                      ? 'px-1.5 py-0.5 rounded bg-amber-500 text-black font-extrabold text-[10px] tabular-nums'
+                      : activeTradeCoach.pnlUsd >= 0
+                      ? 'px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/50 text-[#00E599] font-extrabold text-[10px] tabular-nums'
+                      : 'px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/50 text-[#FF2A55] font-extrabold text-[10px] tabular-nums'
+                    : 'hidden'
+                }
+              >
+                {activeTradeCoach
+                  ? `${activeTradeCoach.direction} ${activeTradeCoach.pnlUsd >= 0 ? '+' : '-'}$${Math.abs(activeTradeCoach.pnlUsd).toFixed(2)} ${activeTradeCoach.shouldExit ? 'EXIT' : 'HOLD'}`
+                  : ''}
+              </span>
             </div>
           )}
         </div>
@@ -380,11 +494,22 @@ export const UnifiedHeader = memo(
           {/* Latency */}
           <div
             className="hidden lg:flex items-center gap-1 text-[11px] text-slate-400 whitespace-nowrap shrink-0"
-            title="Calibrated Exchange Stream Latency (Web Worker)"
+            title="Calibrated One-Way Exchange Wire Latency (Tokyo ws-fapi Synced)"
           >
             <Activity className="w-3 h-3 text-cyan-400" />
-            <span ref={latencySpanRef} className="font-bold text-[#10B981] tabular-nums">
-              {exchangeLatencyMs > 0 ? `${exchangeLatencyMs}ms` : '<15ms'}
+            <span
+              ref={latencySpanRef}
+              className={`font-bold tabular-nums ${
+                exchangeLatencyMs <= 0
+                  ? 'text-slate-400'
+                  : exchangeLatencyMs <= 95
+                  ? 'text-[#10B981]'
+                  : exchangeLatencyMs <= 160
+                  ? 'text-cyan-300'
+                  : 'text-amber-300'
+              }`}
+            >
+              {exchangeLatencyMs > 0 ? `${Math.round(exchangeLatencyMs)}ms` : '--ms'}
             </span>
             {workerActive && (
               <span className="text-[9px] font-bold text-cyan-400/80 ml-0.5">WKR</span>

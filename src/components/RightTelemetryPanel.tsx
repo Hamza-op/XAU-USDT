@@ -1,10 +1,11 @@
-import React, { memo, useState } from 'react';
+import React, { memo, useEffect, useState } from 'react';
 import {
   hasLiquidityOverlay,
   isGoldSymbol,
   TerminalConfig,
   SignalState,
   TelemetryState,
+  UpstreamLeadVenue,
 } from '../types/terminal';
 import { formatCompactUsd, getMarketPreset } from '../utils/engine';
 import {
@@ -30,6 +31,9 @@ interface RightTelemetryPanelProps {
   onChangeConfig: (newConfig: Partial<TerminalConfig>) => void;
   signalState: SignalState;
   telemetry: TelemetryState;
+  upstreamConnected?: Partial<Record<UpstreamLeadVenue, boolean>>;
+  swissquoteProxyUrl?: string;
+  onChangeSwissquoteProxyUrl?: (url: string) => void;
   onTriggerImpulse: (direction: 'long' | 'short' | 'take_profit') => void;
   onTriggerSweepDrill?: () => void;
   onToggleSimulation: (enabled: boolean) => void;
@@ -42,6 +46,9 @@ export const RightTelemetryPanel: React.FC<RightTelemetryPanelProps> = memo(({
   onChangeConfig,
   signalState,
   telemetry,
+  upstreamConnected,
+  swissquoteProxyUrl = '',
+  onChangeSwissquoteProxyUrl,
   onTriggerImpulse,
   onTriggerSweepDrill,
   onToggleSimulation,
@@ -71,9 +78,26 @@ export const RightTelemetryPanel: React.FC<RightTelemetryPanelProps> = memo(({
   } = telemetry;
 
   const [showSliders, setShowSliders] = useState(true);
+  const [proxyDraft, setProxyDraft] = useState(swissquoteProxyUrl);
+  useEffect(() => {
+    setProxyDraft(swissquoteProxyUrl);
+  }, [swissquoteProxyUrl]);
   const preset = getMarketPreset(config.symbol);
   const isGold = isGoldSymbol(config.symbol);
   const showLiqControls = hasLiquidityOverlay(config.symbol);
+  const micro = telemetry.microstructure;
+  const mbScore = Math.round(micro?.multiBookScore ?? 0);
+  const ofiCks3s = Math.round(micro?.ofiCks3s ?? micro?.ofiScore ?? 0);
+  const whale10s = micro?.whaleCvd10s ?? 0;
+  const whale5s = micro?.whaleCvd5s ?? 0;
+  const wallDir = micro?.wallEaterDirection ?? 'NEUTRAL';
+  const indexPrice = micro?.indexPrice ?? 0;
+  const basisUsd = micro?.basisUsd ?? 0;
+  const basisZ30m = micro?.basisZ30m ?? 0;
+  const activeSweep5m = micro?.activeSweep5m ?? null;
+  const upstreamLead = micro?.upstreamLead;
+  const coach = signalState.activeTradeCoach ?? micro?.activeTradeCoach ?? null;
+  const priceMove60s = micro?.priceMove60s ?? 0;
 
   const formatDelta = (val: number) =>
     val >= 0 ? `+$${(val / 1000).toFixed(1)}k` : `-$${(Math.abs(val) / 1000).toFixed(1)}k`;
@@ -124,7 +148,7 @@ export const RightTelemetryPanel: React.FC<RightTelemetryPanelProps> = memo(({
             PRIMARY FEED SOURCE
           </span>
           <span className="tabular-nums text-slate-400">
-            {tps} TPS · {Math.round(fps)} FPS · {exchangeLatencyMs > 0 ? `${exchangeLatencyMs}ms` : '12ms'}
+            {tps} TPS · {Math.round(fps)} FPS · {exchangeLatencyMs > 0 ? `${Math.round(exchangeLatencyMs)}ms` : '--ms'}
           </span>
         </div>
 
@@ -163,6 +187,19 @@ export const RightTelemetryPanel: React.FC<RightTelemetryPanelProps> = memo(({
             {futuresBasis >= 0 ? '+' : '-'}${Math.abs(futuresBasis).toFixed(2)}
           </span>
         </div>
+
+        {isGold && (
+          <div
+            data-testid="radar-ecmp-race"
+            className="flex items-center justify-between text-[9.5px] text-slate-400 px-0.5 pt-1 border-t border-white/5 tabular-nums"
+          >
+            <span>ECMP PORT RACE:</span>
+            <span className="font-bold text-cyan-300">
+              {telemetry.workerActive ? 'WKR' : 'MAIN'} · 3x BOOK + D5/D20/MARK ·{' '}
+              {exchangeLatencyMs > 0 ? `${Math.round(exchangeLatencyMs)}ms` : 'SYNC'}
+            </span>
+          </div>
+        )}
       </div>
 
       {/* 3S WHALE CVD AGGRESSION & BOOK IMBALANCE */}
@@ -248,6 +285,308 @@ export const RightTelemetryPanel: React.FC<RightTelemetryPanelProps> = memo(({
       {/* MULTI-VENUE GOLD ORACLE & ANTI-FAKEOUT SHIELD (XAU/USDT) */}
       {isGold && (
         <>
+          {/* QUANT ALPHA ENGINE: MULTIBOOK, CKS OFI, WHALE CVD, WALL EATER & INDEX BASIS Z */}
+          <div
+            data-testid="radar-gold-alpha"
+            className="bg-[#0C1017] border border-emerald-500/25 rounded-xl p-2.5 flex flex-col gap-2 shrink-0"
+          >
+            <div className="flex items-center justify-between text-[10px]">
+              <span className="font-bold text-[#00E599] uppercase tracking-wider flex items-center gap-1.5">
+                <Zap className="w-3 h-3 text-[#00E599]" />
+                GOLD ALPHA TELEMETRY
+              </span>
+              <span
+                className={`font-extrabold text-[9px] px-1.5 py-0.5 rounded ${
+                  micro?.alphaRegime && micro.alphaRegime !== 'NEUTRAL'
+                    ? 'bg-emerald-500/20 text-[#00E599]'
+                    : 'bg-white/5 text-slate-400'
+                }`}
+              >
+                {micro?.alphaRegime && micro.alphaRegime !== 'NEUTRAL'
+                  ? micro.alphaRegime.replace(/_/g, ' ')
+                  : 'SCANNING'}
+              </span>
+            </div>
+
+            {coach && (
+              <div
+                className={`flex items-center justify-between px-2 py-1 rounded border text-[10px] font-extrabold tabular-nums ${
+                  coach.shouldExit
+                    ? 'bg-amber-500/20 border-amber-400 text-amber-300'
+                    : coach.pnlUsd >= 0
+                    ? 'bg-emerald-950/50 border-[#00E599]/50 text-[#00E599]'
+                    : 'bg-rose-950/50 border-[#FF2A55]/50 text-[#FF2A55]'
+                }`}
+              >
+                <span>
+                  COACH {coach.direction} @ ${coach.entryPrice.toFixed(2)} ({coach.ageSec.toFixed(0)}s)
+                </span>
+                <span>
+                  {coach.pnlUsd >= 0 ? '+' : '-'}${Math.abs(coach.pnlUsd).toFixed(2)} ·{' '}
+                  {coach.shouldExit ? 'EXIT' : 'HOLD'}
+                </span>
+              </div>
+            )}
+
+            {/* MULTI-BOOK (L1+L5+L20) Bar */}
+            <div className="flex flex-col gap-1">
+              <div className="flex items-center justify-between text-[10px] tabular-nums">
+                <span className="text-slate-400 font-bold">MULTI-BOOK (L1+L5+L20)</span>
+                <span
+                  className={`font-extrabold ${
+                    mbScore >= 35
+                      ? 'text-[#00E599]'
+                      : mbScore <= -35
+                      ? 'text-[#FF2A55]'
+                      : 'text-slate-200'
+                  }`}
+                >
+                  {mbScore >= 0 ? '+' : ''}
+                  {mbScore}
+                </span>
+              </div>
+              <div className="relative w-full h-2 bg-[#06080D] rounded-full overflow-hidden border border-white/10">
+                <div className="absolute left-1/2 top-0 bottom-0 w-px bg-white/25 z-10" />
+                <div
+                  className={`h-full transition-all duration-75 ${
+                    mbScore >= 0 ? 'bg-[#00E599]' : 'bg-[#FF2A55]'
+                  }`}
+                  style={{
+                    width: `${Math.max(4, Math.min(96, (mbScore + 100) / 2))}%`,
+                  }}
+                />
+              </div>
+              <div className="flex items-center justify-between text-[9px] text-slate-400 tabular-nums">
+                <span>L5: {((micro?.l5Imb ?? 0) * 100).toFixed(0)}%</span>
+                <span>L20: {((micro?.l20Imb ?? 0) * 100).toFixed(0)}%</span>
+                <span>60S: {priceMove60s >= 0 ? '+' : '-'}${Math.abs(priceMove60s).toFixed(2)}</span>
+              </div>
+            </div>
+
+            {/* CKS OFI (3S) Bar */}
+            <div className="flex flex-col gap-1">
+              <div className="flex items-center justify-between text-[10px] tabular-nums">
+                <span className="text-slate-400 font-bold">CKS OFI (3S)</span>
+                <span
+                  className={`font-extrabold ${
+                    ofiCks3s >= 35
+                      ? 'text-[#00E599]'
+                      : ofiCks3s <= -35
+                      ? 'text-[#FF2A55]'
+                      : 'text-slate-200'
+                  }`}
+                >
+                  {ofiCks3s >= 0 ? '+' : ''}
+                  {ofiCks3s}
+                </span>
+              </div>
+              <div className="w-full h-2 bg-[#06080D] rounded-full overflow-hidden border border-white/10">
+                <div
+                  className={`h-full transition-all duration-75 ${
+                    ofiCks3s >= 0 ? 'bg-cyan-400' : 'bg-rose-400'
+                  }`}
+                  style={{
+                    width: `${Math.max(4, Math.min(96, (ofiCks3s + 100) / 2))}%`,
+                  }}
+                />
+              </div>
+            </div>
+
+            {/* WHALE CVD (10S) & WALL EATER */}
+            <div className="grid grid-cols-2 gap-1.5 text-[10px] tabular-nums">
+              <div className="bg-[#06080D] border border-white/[0.06] rounded p-1.5 flex flex-col gap-0.5">
+                <span className="text-slate-400 text-[9px]">WHALE CVD (10S)</span>
+                <strong
+                  className={
+                    whale10s >= 75000
+                      ? 'text-[#00E599]'
+                      : whale10s <= -75000
+                      ? 'text-[#FF2A55]'
+                      : whale10s >= 0
+                      ? 'text-emerald-300'
+                      : 'text-rose-300'
+                  }
+                >
+                  {formatDelta(whale10s)}
+                </strong>
+                <span className="text-[8.5px] text-slate-500">5S: {formatDelta(whale5s)}</span>
+              </div>
+              <div className="bg-[#06080D] border border-white/[0.06] rounded p-1.5 flex flex-col gap-0.5">
+                <span className="text-slate-400 text-[9px]">WALL EATER</span>
+                <strong
+                  className={
+                    wallDir === 'LONG'
+                      ? 'text-[#00E599]'
+                      : wallDir === 'SHORT'
+                      ? 'text-[#FF2A55]'
+                      : 'text-slate-300'
+                  }
+                >
+                  {wallDir === 'NEUTRAL' ? 'BALANCED' : `EAT → ${wallDir}`}
+                </strong>
+                <span className="text-[8.5px] text-slate-500">
+                  {activeSweep5m
+                    ? `5M ${activeSweep5m.direction} $${activeSweep5m.sweptLevel.toFixed(2)}`
+                    : '5M SWEEP: CLEAR'}
+                </span>
+              </div>
+            </div>
+
+            {/* PERP vs INDEX BASIS Z */}
+            <div className="bg-[#06080D] border border-white/[0.06] rounded p-1.5 flex items-center justify-between text-[10px] tabular-nums">
+              <span className="text-slate-400 font-bold">PERP vs INDEX BASIS Z</span>
+              <span className="flex items-center gap-1.5">
+                <span className="text-slate-300">
+                  {indexPrice > 0 ? `$${indexPrice.toFixed(2)}` : '---'}
+                </span>
+                <span className={basisUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                  ({basisUsd >= 0 ? '+' : '-'}${Math.abs(basisUsd).toFixed(2)})
+                </span>
+                <strong
+                  className={
+                    Math.abs(basisZ30m) >= 1.2 ? 'text-amber-300' : 'text-cyan-300'
+                  }
+                >
+                  {basisZ30m >= 0 ? '+' : ''}
+                  {basisZ30m.toFixed(2)}σ
+                </strong>
+              </span>
+            </div>
+          </div>
+
+          {/* UPSTREAM FX/DEX LEADERS & OPTIONAL SWISSQUOTE PROXY */}
+          <div
+            data-testid="radar-upstream-leaders"
+            className="bg-[#0C1017] border border-indigo-400/25 rounded-xl p-2.5 flex flex-col gap-2 shrink-0"
+          >
+            <div className="flex items-center justify-between text-[10px]">
+              <span className="font-bold text-indigo-300 uppercase tracking-wider flex items-center gap-1.5">
+                <Radio className="w-3 h-3 text-indigo-400" />
+                UPSTREAM FX/DEX LEADERS
+              </span>
+              {upstreamLead && upstreamLead.direction !== 'NEUTRAL' ? (
+                <span
+                  className={`font-extrabold text-[9px] px-1.5 py-0.5 rounded tabular-nums ${
+                    upstreamLead.direction === 'LONG'
+                      ? 'bg-[#00E599]/20 text-[#00E599]'
+                      : 'bg-[#FF2A55]/20 text-[#FF2A55]'
+                  }`}
+                >
+                  {upstreamLead.venue.toUpperCase()} {upstreamLead.direction} ({upstreamLead.confidence}%)
+                </span>
+              ) : (
+                <span className="text-[9px] text-slate-400 font-bold">STANDBY</span>
+              )}
+            </div>
+
+            <div className="flex flex-col gap-1">
+              {(
+                [
+                  { id: 'extended', label: 'Extended XAU-USD', tag: 'WS DIRECT' },
+                  { id: 'lighter', label: 'Lighter XAU', tag: 'WS DIRECT' },
+                  {
+                    id: 'swissquote',
+                    label: 'Swissquote FX',
+                    tag: swissquoteProxyUrl ? 'PROXY' : 'OPTIONAL',
+                  },
+                ] as const
+              ).map((item) => {
+                const conn = Boolean(upstreamConnected?.[item.id]);
+                const isActiveLead =
+                  upstreamLead &&
+                  upstreamLead.direction !== 'NEUTRAL' &&
+                  upstreamLead.venue === item.id;
+                return (
+                  <div
+                    key={item.id}
+                    className="flex items-center justify-between text-[10px] px-1.5 py-1 rounded bg-[#06080D] border border-white/[0.06] tabular-nums"
+                  >
+                    <span className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                          conn
+                            ? 'bg-[#00E599]'
+                            : item.id === 'swissquote' && !swissquoteProxyUrl
+                            ? 'bg-slate-600'
+                            : 'bg-amber-400'
+                        }`}
+                      />
+                      <span className="text-slate-200 font-bold truncate">{item.label}</span>
+                    </span>
+                    <span className="flex items-center gap-1.5 shrink-0">
+                      {isActiveLead ? (
+                        <strong
+                          className={
+                            upstreamLead.direction === 'LONG' ? 'text-[#00E599]' : 'text-[#FF2A55]'
+                          }
+                        >
+                          {upstreamLead.direction === 'LONG' ? '▲' : '▼'}{' '}
+                          {upstreamLead.divUsd >= 0 ? '+' : '-'}$
+                          {Math.abs(upstreamLead.divUsd).toFixed(2)}
+                        </strong>
+                      ) : (
+                        <span className="text-[9px] text-slate-400">
+                          {conn ? 'ONLINE' : item.tag}
+                        </span>
+                      )}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+
+            {onChangeSwissquoteProxyUrl && (
+              <div className="flex flex-col gap-1 pt-1 border-t border-white/5">
+                <label
+                  htmlFor="swissquote-proxy-input"
+                  className="text-[9px] text-slate-400 font-bold uppercase"
+                >
+                  Swissquote FX Proxy URL (Optional CORS/SSE Worker)
+                </label>
+                <div className="flex items-center gap-1">
+                  <input
+                    id="swissquote-proxy-input"
+                    data-testid="swissquote-proxy-input"
+                    type="url"
+                    value={proxyDraft}
+                    onChange={(e) => setProxyDraft(e.target.value)}
+                    onBlur={() => {
+                      if (proxyDraft.trim() !== swissquoteProxyUrl) {
+                        onChangeSwissquoteProxyUrl(proxyDraft);
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        onChangeSwissquoteProxyUrl(proxyDraft);
+                      }
+                    }}
+                    placeholder="https://your-worker.workers.dev/xau"
+                    className="flex-1 min-w-0 bg-[#06080D] border border-white/15 rounded px-2 py-1 text-[10px] text-white placeholder:text-slate-600 focus:outline-none focus:border-cyan-400"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => onChangeSwissquoteProxyUrl(proxyDraft)}
+                    className="px-2 py-1 rounded bg-cyan-500/20 border border-cyan-400/40 text-cyan-300 hover:bg-cyan-500/30 text-[9px] font-bold shrink-0"
+                  >
+                    SET
+                  </button>
+                  {swissquoteProxyUrl && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProxyDraft('');
+                        onChangeSwissquoteProxyUrl('');
+                      }}
+                      className="px-1.5 py-1 rounded bg-white/5 border border-white/10 text-slate-400 hover:text-white text-[9px] font-bold shrink-0"
+                    >
+                      CLR
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
           <div
             data-testid="radar-multi-venue-oracle"
             className="bg-[#0C1017] border border-cyan-500/25 rounded-xl p-2.5 flex flex-col gap-2 shrink-0"
@@ -418,19 +757,19 @@ export const RightTelemetryPanel: React.FC<RightTelemetryPanelProps> = memo(({
               <button
                 type="button"
                 onClick={() => {
-                  const cur = config.renderMode || 'stable';
+                  const cur = config.renderMode || 'turbo';
                   const next = cur === 'stable' ? 'smooth' : cur === 'smooth' ? 'turbo' : 'stable';
                   onChangeConfig({ renderMode: next });
                 }}
                 className={`py-1 px-2 rounded border transition-colors ${
-                  (config.renderMode || 'stable') === 'stable'
+                  (config.renderMode || 'turbo') === 'stable'
                     ? 'bg-emerald-500/20 border-emerald-400/50 text-[#00E599]'
                     : config.renderMode === 'smooth'
                     ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-300'
                     : 'bg-amber-500/20 border-amber-400/50 text-amber-300'
                 }`}
               >
-                {(config.renderMode || 'stable') === 'stable'
+                {(config.renderMode || 'turbo') === 'stable'
                   ? 'RENDER: STABLE'
                   : config.renderMode === 'smooth'
                   ? 'RENDER: SMOOTH'
