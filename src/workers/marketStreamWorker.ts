@@ -1,4 +1,4 @@
-import { GoldVenueId, isGoldSymbol, MarketSymbol } from '../types/terminal';
+import { BookTicker, GoldVenueId, isGoldSymbol, MarketSymbol } from '../types/terminal';
 import { clockCalibrator, GoldPeerStreamManager, MarketStreamManager } from '../utils/streams';
 
 let streamManager: MarketStreamManager | null = null;
@@ -10,6 +10,58 @@ let lastBookAsk = 0;
 let lastDepthPostMs = 0;
 let lastDepthBid = 0;
 let lastDepthAsk = 0;
+
+// Piggyback book + depth updates onto the same synchronous tick postMessage (cuts IPC by ~66% at 150Hz)
+let pendingBook: { bookTicker: BookTicker; source: 'spot' | 'futures' } | null = null;
+let pendingDepth: {
+  bidPrice: number;
+  bidQty: number;
+  askPrice: number;
+  askQty: number;
+  bidDepth5: number;
+  askDepth5: number;
+  timeMs: number;
+} | null = null;
+let microFlushScheduled = false;
+
+function scheduleAuxiliaryFlush() {
+  if (microFlushScheduled) return;
+  microFlushScheduled = true;
+  queueMicrotask(() => {
+    microFlushScheduled = false;
+    if (pendingBook && pendingDepth) {
+      const b = pendingBook;
+      const d = pendingDepth;
+      pendingBook = null;
+      pendingDepth = null;
+      self.postMessage({
+        type: 'bookDepth',
+        bookTicker: b.bookTicker,
+        source: b.source,
+        bidDepth5: d.bidDepth5,
+        askDepth5: d.askDepth5,
+        timeMs: d.timeMs,
+      });
+    } else if (pendingBook) {
+      const b = pendingBook;
+      pendingBook = null;
+      self.postMessage({ type: 'book', bookTicker: b.bookTicker, source: b.source });
+    } else if (pendingDepth) {
+      const d = pendingDepth;
+      pendingDepth = null;
+      self.postMessage({
+        type: 'depth',
+        bidPrice: d.bidPrice,
+        bidQty: d.bidQty,
+        askPrice: d.askPrice,
+        askQty: d.askQty,
+        bidDepth5: d.bidDepth5,
+        askDepth5: d.askDepth5,
+        timeMs: d.timeMs,
+      });
+    }
+  });
+}
 
 function initManagers(initialSymbol: MarketSymbol) {
   currentSymbol = initialSymbol;
@@ -27,6 +79,10 @@ function initManagers(initialSymbol: MarketSymbol) {
   streamManager = new MarketStreamManager(
     {
       onTradeTick: (timeMs, price, qty, isBuyerMaker, source, exchangeTimeMs, isBookLead) => {
+        const b = pendingBook;
+        const d = pendingDepth;
+        pendingBook = null;
+        pendingDepth = null;
         self.postMessage({
           type: 'tick',
           timeMs,
@@ -36,35 +92,31 @@ function initManagers(initialSymbol: MarketSymbol) {
           source,
           exchangeTimeMs,
           isBookLead,
+          bookTicker: b?.bookTicker,
+          bookSource: b?.source,
+          depth: d,
         });
       },
       onBookTicker: (bookTicker, source) => {
         const now = Date.now();
         const bboChanged = bookTicker.bidPrice !== lastBookBid || bookTicker.askPrice !== lastBookAsk;
-        if (bboChanged || now - lastBookPostMs >= 40) {
+        if (bboChanged || now - lastBookPostMs >= 35) {
           lastBookPostMs = now;
           lastBookBid = bookTicker.bidPrice;
           lastBookAsk = bookTicker.askPrice;
-          self.postMessage({ type: 'book', bookTicker, source });
+          pendingBook = { bookTicker, source };
+          scheduleAuxiliaryFlush();
         }
       },
       onDepthSnapshot: (bidPrice, bidQty, askPrice, askQty, bidDepth5, askDepth5, timeMs) => {
         const now = Date.now();
         const bboChanged = bidPrice !== lastDepthBid || askPrice !== lastDepthAsk;
-        if (bboChanged || now - lastDepthPostMs >= 20) {
+        if (bboChanged || now - lastDepthPostMs >= 25) {
           lastDepthPostMs = now;
           lastDepthBid = bidPrice;
           lastDepthAsk = askPrice;
-          self.postMessage({
-            type: 'depth',
-            bidPrice,
-            bidQty,
-            askPrice,
-            askQty,
-            bidDepth5,
-            askDepth5,
-            timeMs,
-          });
+          pendingDepth = { bidPrice, bidQty, askPrice, askQty, bidDepth5, askDepth5, timeMs };
+          scheduleAuxiliaryFlush();
         }
       },
       onConnectionChange: (stream, connected) => {

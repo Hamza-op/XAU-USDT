@@ -34,8 +34,11 @@ import {
 } from '../utils/engine';
 import { Crosshair, Flame, Layers, Target } from 'lucide-react';
 
+export type ChartTimeframe = '1s' | '5s' | '15s' | '1m';
+
 export interface ChartContainerRef {
   updateCurrentCandle: (candle: Candle) => void;
+  pushLiveTick?: (timeMs: number, price: number, qty: number) => void;
   updateBookPressure?: (bidImbalancePct: number, bidPrice: number, askPrice: number) => void;
   updateMicrostructureHud?: (
     er: number,
@@ -136,6 +139,15 @@ export const ChartContainer = memo(
 
       const [noWicks, setNoWicks] = useState<boolean>(() => isGoldSymbol(symbol));
       const [freeYScale, setFreeYScale] = useState<boolean>(false);
+      const [chartTf, setChartTf] = useState<ChartTimeframe>('1m');
+      const chartTfRef = useRef<ChartTimeframe>('1m');
+      const liveTicksRef = useRef<{ t: number; p: number; q: number }[]>([]);
+      const subCandlesRef = useRef<Candle[]>([]);
+      const bookGaugeFillRef = useRef<HTMLDivElement>(null);
+      const lastGaugeUpdateMsRef = useRef<number>(0);
+      const turboFrameLockedRef = useRef<boolean>(false);
+      const turboPendingCandleRef = useRef<Candle | null>(null);
+      const turboFrameRafIdRef = useRef<number | null>(null);
       const [showVolOverlay, setShowVolOverlay] = useState<boolean>(true);
       const [tfFilter, setTfFilter] = useState<'ALL' | LiquidityTimeframe>(liquidityTfFilter);
       const [hudLiquidity, setHudLiquidity] = useState<LiquidityState>({
@@ -793,9 +805,54 @@ export const ChartContainer = memo(
 
       drawLiquidityCanvasRef.current = scheduleLiquidityCanvasDraw;
 
+      const getTfSec = (tf: ChartTimeframe): number =>
+        tf === '1s' ? 1 : tf === '5s' ? 5 : tf === '15s' ? 15 : 60;
+
+      const buildSubCandlesForTf = (tf: ChartTimeframe): Candle[] => {
+        const tfSec = getTfSec(tf);
+        const tfMs = tfSec * 1000;
+        const ticks = liveTicksRef.current;
+        const bars: Candle[] = [];
+        for (let i = 0; i < ticks.length; i++) {
+          const tk = ticks[i];
+          const bucket = Math.floor(tk.t / tfMs) * tfSec;
+          const last = bars.length > 0 ? bars[bars.length - 1] : null;
+          if (!last || bucket > last.time) {
+            const open = last ? last.close : tk.p;
+            bars.push({
+              time: bucket,
+              open,
+              high: open > tk.p ? open : tk.p,
+              low: open < tk.p ? open : tk.p,
+              close: tk.p,
+              volume: tk.q,
+            });
+          } else if (bucket === last.time) {
+            last.close = tk.p;
+            if (tk.p > last.high) last.high = tk.p;
+            if (tk.p < last.low) last.low = tk.p;
+            last.volume += tk.q;
+          }
+        }
+        if (bars.length === 0 && latestCandleRef.current) {
+          const seedPrice = latestCandleRef.current.close;
+          const nowBucket = Math.floor(Date.now() / tfMs) * tfSec;
+          bars.push({
+            time: nowBucket,
+            open: seedPrice,
+            high: seedPrice,
+            low: seedPrice,
+            close: seedPrice,
+            volume: 0,
+          });
+        }
+        return bars.slice(-240);
+      };
+
       const syncFullSeriesToChart = (preserveViewport: boolean = true) => {
         if (!seriesRef.current) return;
-        const rawCandles = allCandlesRef.current || [];
+        const rawCandles =
+          chartTfRef.current === '1m' ? allCandlesRef.current || [] : subCandlesRef.current || [];
         if (rawCandles.length === 0) return;
 
         // Capture user's exact zoom width & pan position before setData so background backfills
@@ -877,6 +934,12 @@ export const ChartContainer = memo(
           window.cancelAnimationFrame(smoothRafIdRef.current);
           smoothRafIdRef.current = null;
         }
+        if (turboFrameRafIdRef.current !== null && typeof window !== 'undefined') {
+          window.cancelAnimationFrame(turboFrameRafIdRef.current);
+          turboFrameRafIdRef.current = null;
+        }
+        turboFrameLockedRef.current = false;
+        turboPendingCandleRef.current = null;
         if (!isInspectingCrosshairRef.current) {
           updateOhlcHudDom(last);
         }
@@ -884,6 +947,39 @@ export const ChartContainer = memo(
         drawLiquidityCanvasRef.current?.();
       };
       syncFullSeriesFnRef.current = syncFullSeriesToChart;
+
+      const handleSelectChartTf = (nextTf: ChartTimeframe) => {
+        if (chartTfRef.current === nextTf) return;
+        chartTfRef.current = nextTf;
+        setChartTf(nextTf);
+        chartRef.current?.timeScale().applyOptions({
+          secondsVisible: nextTf !== '1m',
+        });
+        if (nextTf === '1m') {
+          syncFullSeriesToChart(false);
+          const total = (allCandlesRef.current || []).length;
+          if (chartRef.current && total > 0) {
+            if (total > 65) {
+              chartRef.current.timeScale().setVisibleLogicalRange({
+                from: Math.max(0, total - 60),
+                to: total + 3,
+              });
+            } else {
+              chartRef.current.timeScale().fitContent();
+            }
+          }
+        } else {
+          const bars = buildSubCandlesForTf(nextTf);
+          subCandlesRef.current = bars;
+          syncFullSeriesToChart(false);
+          if (chartRef.current && bars.length > 0) {
+            chartRef.current.timeScale().setVisibleLogicalRange({
+              from: Math.max(0, bars.length - 45),
+              to: bars.length + 3,
+            });
+          }
+        }
+      };
 
       const handleToggleNoWicks = () => {
         const next = !noWicksRef.current;
@@ -932,6 +1028,11 @@ export const ChartContainer = memo(
         lastRenderedLowRef.current = -1;
         smoothDisplayedCloseRef.current = 0;
         medianFilterRef.current.reset();
+        liveTicksRef.current = [];
+        subCandlesRef.current = [];
+        chartTfRef.current = '1m';
+        setChartTf('1m');
+        chartRef.current?.timeScale().applyOptions({ secondsVisible: false });
         if (bookPressureRef.current) {
           bookPressureRef.current.textContent = 'BID 50%';
         }
@@ -997,15 +1098,64 @@ export const ChartContainer = memo(
             return;
           }
           latestCandleRef.current = candle;
-          flushCandleDirectRef.current?.(candle);
+          if (chartTfRef.current === '1m') {
+            flushCandleDirectRef.current?.(candle);
+          }
+        },
+        pushLiveTick: (timeMs: number, price: number, qty: number) => {
+          if (!Number.isFinite(price) || price <= 0) return;
+          const ticks = liveTicksRef.current;
+          ticks.push({ t: timeMs, p: price, q: qty });
+          if (ticks.length > 3000) {
+            liveTicksRef.current = ticks.slice(-2400);
+          }
+          const tf = chartTfRef.current;
+          if (tf === '1m') return;
+          const tfSec = getTfSec(tf);
+          const bucket = Math.floor(timeMs / (tfSec * 1000)) * tfSec;
+          const bars = subCandlesRef.current;
+          const last = bars.length > 0 ? bars[bars.length - 1] : null;
+          let activeBar: Candle;
+          if (!last || bucket > last.time) {
+            const open = last ? last.close : price;
+            activeBar = {
+              time: bucket,
+              open,
+              high: open > price ? open : price,
+              low: open < price ? open : price,
+              close: price,
+              volume: qty,
+            };
+            bars.push(activeBar);
+            if (bars.length > 240) bars.shift();
+          } else if (bucket === last.time) {
+            last.close = price;
+            if (price > last.high) last.high = price;
+            if (price < last.low) last.low = price;
+            last.volume += qty;
+            activeBar = last;
+          } else {
+            return;
+          }
+          flushCandleDirectRef.current?.(activeBar);
         },
         updateBookPressure: (bidImbalancePct: number, _bidPrice: number, _askPrice: number) => {
           const now = Date.now();
+          const clamped = Math.max(0, Math.min(100, Math.round(bidImbalancePct)));
+          if (bookGaugeFillRef.current && now - lastGaugeUpdateMsRef.current >= 16) {
+            lastGaugeUpdateMsRef.current = now;
+            bookGaugeFillRef.current.style.width = `${clamped}%`;
+            bookGaugeFillRef.current.style.backgroundColor =
+              clamped >= 62
+                ? '#00FFAD'
+                : clamped <= 38
+                ? '#FF2A55'
+                : 'rgba(148, 163, 184, 0.55)';
+          }
           if (now - lastBookHudUpdateMsRef.current < 120) return;
           lastBookHudUpdateMsRef.current = now;
           const el = bookPressureRef.current;
           if (!el) return;
-          const clamped = Math.max(0, Math.min(100, Math.round(bidImbalancePct)));
           el.textContent = `BID ${clamped}%`;
           el.className =
             clamped >= 58
@@ -1016,7 +1166,7 @@ export const ChartContainer = memo(
         },
         updatePriceLines: (_currentPrice: number, delayedPrice: number) => {
           const now = Date.now();
-          if (now - lastPriceUpdateTimeRef.current < 80) return;
+          if (now - lastPriceUpdateTimeRef.current < 150) return;
 
           const currentLag = lagSecondsRef.current;
           const shouldShow = currentLag > 0 || showGhostRef.current;
@@ -1030,7 +1180,7 @@ export const ChartContainer = memo(
             return;
           }
 
-          if (Math.abs(delayedPrice - lastGhostPriceRef.current) < 0.01 && lastGhostVisibleRef.current === true) {
+          if (Math.abs(delayedPrice - lastGhostPriceRef.current) < 0.04 && lastGhostVisibleRef.current === true) {
             return;
           }
 
@@ -1193,10 +1343,13 @@ export const ChartContainer = memo(
               }
             }
             const shouldFit =
+              chartTfRef.current === '1m' &&
               (!hasFittedOnceRef.current || (forceFit && !userInteractedRef.current)) &&
               chartRef.current !== null &&
               allCandles.length > 0;
-            syncFullSeriesToChart(!shouldFit);
+            if (chartTfRef.current === '1m') {
+              syncFullSeriesToChart(!shouldFit);
+            }
 
             if (shouldFit && chartRef.current) {
               hasFittedOnceRef.current = true;
@@ -1356,7 +1509,15 @@ export const ChartContainer = memo(
             if (!res || !res.priceRange) return res;
             const minVal = res.priceRange.minValue;
             const maxVal = res.priceRange.maxValue;
-            const span = Math.max(isGoldSymbol(symbolRef.current) ? 4.5 : 45, maxVal - minVal);
+            const isSubMin = chartTfRef.current !== '1m';
+            const minSpan = isGoldSymbol(symbolRef.current)
+              ? isSubMin
+                ? 1.2
+                : 4.5
+              : isSubMin
+              ? 18
+              : 45;
+            const span = Math.max(minSpan, maxVal - minVal);
             const pad = span * 0.13;
             return {
               ...res,
@@ -1693,6 +1854,100 @@ export const ChartContainer = memo(
           }
         };
 
+        const commitTurboCandleNow = (c: Candle, isNewBar: boolean) => {
+          const series = seriesRef.current;
+          if (!series) return;
+          const nowPerf = performance.now();
+          const isGold = isGoldSymbol(symbolRef.current);
+          const bodyOnly = noWicksRef.current;
+          const snappedClose = isNewBar
+            ? c.close
+            : stepTurboCandleClose(
+                lastRenderedCloseRef.current,
+                c.close,
+                c.open,
+                isGold ? 0.01 : 0.25
+              );
+          const displayHigh = bodyOnly
+            ? Math.max(c.open, snappedClose)
+            : Math.max(c.high, c.open, snappedClose);
+          const displayLow = bodyOnly
+            ? Math.min(c.open, snappedClose)
+            : Math.min(c.low, c.open, snappedClose);
+
+          if (
+            !isNewBar &&
+            snappedClose === lastRenderedCloseRef.current &&
+            displayHigh === lastRenderedHighRef.current &&
+            displayLow === lastRenderedLowRef.current
+          ) {
+            return;
+          }
+
+          if (smoothRafIdRef.current !== null && typeof window !== 'undefined') {
+            window.cancelAnimationFrame(smoothRafIdRef.current);
+            smoothRafIdRef.current = null;
+          }
+          lastDirectTurboCommitMsRef.current = nowPerf;
+          lastRenderedTimeRef.current = c.time;
+          lastRenderedCloseRef.current = snappedClose;
+          lastRenderedHighRef.current = displayHigh;
+          lastRenderedLowRef.current = displayLow;
+          smoothDisplayedCloseRef.current = snappedClose;
+          const isBull = computeCandlePolarity(
+            c.open,
+            snappedClose,
+            smoothLastBullRef.current,
+            0
+          );
+          smoothLastBullRef.current = isBull;
+          const fillColor = isBull ? '#00E599' : '#FF2A55';
+          const borderColor = isBull ? '#00FFAD' : '#FF3B65';
+
+          mutableCandleUpdate.time = c.time as Time;
+          mutableCandleUpdate.open = c.open;
+          mutableCandleUpdate.high = displayHigh;
+          mutableCandleUpdate.low = displayLow;
+          mutableCandleUpdate.close = snappedClose;
+          mutableCandleUpdate.color = fillColor;
+          mutableCandleUpdate.borderColor = borderColor;
+          mutableCandleUpdate.wickColor = bodyOnly ? 'transparent' : fillColor;
+
+          try {
+            series.update(mutableCandleUpdate);
+            if (volumeSeriesRef.current && (isNewBar || nowPerf - lastVolumeSyncMsRef.current >= 250)) {
+              lastVolumeSyncMsRef.current = nowPerf;
+              mutableVolumeUpdate.time = c.time as Time;
+              mutableVolumeUpdate.value = c.volume;
+              mutableVolumeUpdate.color = isBull
+                ? 'rgba(0, 229, 153, 0.22)'
+                : 'rgba(255, 42, 85, 0.22)';
+              volumeSeriesRef.current.update(mutableVolumeUpdate);
+            }
+            if (!isInspectingCrosshairRef.current && nowPerf - lastOhlcDomUpdateMsRef.current >= 33) {
+              lastOhlcDomUpdateMsRef.current = nowPerf;
+              updateOhlcHudDom(c);
+            }
+          } catch {
+            syncFullSeriesFnRef.current?.(true);
+          }
+        };
+
+        const scheduleTurboFrameUnlock = () => {
+          if (turboFrameRafIdRef.current !== null || typeof window === 'undefined') return;
+          turboFrameRafIdRef.current = window.requestAnimationFrame(() => {
+            turboFrameRafIdRef.current = null;
+            const pending = turboPendingCandleRef.current;
+            turboPendingCandleRef.current = null;
+            if (pending) {
+              commitTurboCandleNow(pending, pending.time !== lastRenderedTimeRef.current);
+              scheduleTurboFrameUnlock();
+            } else {
+              turboFrameLockedRef.current = false;
+            }
+          });
+        };
+
         flushCandleDirectRef.current = (c: Candle) => {
           if (!seriesRef.current) return;
           if (c.time < lastRenderedTimeRef.current) {
@@ -1700,17 +1955,19 @@ export const ChartContainer = memo(
             return;
           }
 
-          // If more than 1 minute elapsed since the last rendered bar (e.g., background wake/sleep),
+          const stepSec = getTfSec(chartTfRef.current);
+
+          // If more than 1 bar elapsed since the last rendered bar (e.g., background wake/sleep),
           // immediately repaint the full series so not a single intermediate candle is ever skipped
-          if (lastRenderedTimeRef.current > 0 && c.time > lastRenderedTimeRef.current + 60) {
+          if (chartTfRef.current === '1m' && lastRenderedTimeRef.current > 0 && c.time > lastRenderedTimeRef.current + stepSec) {
             syncFullSeriesFnRef.current?.();
             return;
           }
 
-          // On a normal minute rollover, synchronously commit the finalized previous bar's true close
-          // before advancing to the new minute bar so an unfinished rAF never freezes a bar early
+          // On a normal bar rollover, synchronously commit the finalized previous bar's true close
+          // before advancing to the new bar so an unfinished rAF never freezes a bar early
           if (lastRenderedTimeRef.current > 0 && c.time > lastRenderedTimeRef.current) {
-            const list = allCandlesRef.current;
+            const list = chartTfRef.current === '1m' ? allCandlesRef.current : subCandlesRef.current;
             if (list && list.length >= 2) {
               const prevBar = list[list.length - 2];
               if (prevBar.time === lastRenderedTimeRef.current) {
@@ -1738,7 +1995,7 @@ export const ChartContainer = memo(
             medianFilterRef.current.reset();
             const filteredClose = useMedian ? medianFilterRef.current.push(c.close) : c.close;
             smoothTargetCandleRef.current = { ...c, close: filteredClose };
-            // Snap cleanly on new 1m candle open
+            // Snap cleanly on new candle open
             smoothDisplayedCloseRef.current = filteredClose;
             smoothLastFrameMsRef.current = performance.now();
           } else {
@@ -1750,88 +2007,21 @@ export const ChartContainer = memo(
             existing.volume = c.volume;
           }
 
-          // TURBO 0ms Single-Frame Direct Commit: bypass extra rAF wrapper so Lightweight Charts
-          // paints on the very next vsync (-16.7ms latency) with 240Hz cap (4ms).
-          const nowPerf = performance.now();
+          // TURBO 0ms Vsync-Leading Coalesced Commit:
+          // First tick of each display frame commits IMMEDIATELY (0ms latency to next vsync).
+          // Subsequent intra-frame bursts coalesce into ONE flush on the next rAF (5x-10x less CPU).
           const isNewBar = c.time !== lastRenderedTimeRef.current;
-          if (
-            renderModeRef.current === 'turbo' &&
-            (isNewBar || nowPerf - lastDirectTurboCommitMsRef.current >= 4)
-          ) {
-            const isGold = isGoldSymbol(symbolRef.current);
-            const bodyOnly = noWicksRef.current;
-            const snappedClose = isNewBar
-              ? c.close
-              : stepTurboCandleClose(
-                  lastRenderedCloseRef.current,
-                  c.close,
-                  c.open,
-                  isGold ? 0.01 : 0.25
-                );
-            const displayHigh = bodyOnly
-              ? Math.max(c.open, snappedClose)
-              : Math.max(c.high, c.open, snappedClose);
-            const displayLow = bodyOnly
-              ? Math.min(c.open, snappedClose)
-              : Math.min(c.low, c.open, snappedClose);
-
-            if (
-              isNewBar ||
-              snappedClose !== lastRenderedCloseRef.current ||
-              displayHigh !== lastRenderedHighRef.current ||
-              displayLow !== lastRenderedLowRef.current
-            ) {
-              if (smoothRafIdRef.current !== null && typeof window !== 'undefined') {
-                window.cancelAnimationFrame(smoothRafIdRef.current);
-                smoothRafIdRef.current = null;
-              }
-              lastDirectTurboCommitMsRef.current = nowPerf;
-              lastRenderedTimeRef.current = c.time;
-              lastRenderedCloseRef.current = snappedClose;
-              lastRenderedHighRef.current = displayHigh;
-              lastRenderedLowRef.current = displayLow;
-              smoothDisplayedCloseRef.current = snappedClose;
-              const isBull = computeCandlePolarity(
-                c.open,
-                snappedClose,
-                smoothLastBullRef.current,
-                0
-              );
-              smoothLastBullRef.current = isBull;
-              const fillColor = isBull ? '#00E599' : '#FF2A55';
-              const borderColor = isBull ? '#00FFAD' : '#FF3B65';
-
-              mutableCandleUpdate.time = c.time as Time;
-              mutableCandleUpdate.open = c.open;
-              mutableCandleUpdate.high = displayHigh;
-              mutableCandleUpdate.low = displayLow;
-              mutableCandleUpdate.close = snappedClose;
-              mutableCandleUpdate.color = fillColor;
-              mutableCandleUpdate.borderColor = borderColor;
-              mutableCandleUpdate.wickColor = bodyOnly ? 'transparent' : fillColor;
-
-              try {
-                seriesRef.current.update(mutableCandleUpdate);
-                if (volumeSeriesRef.current && (isNewBar || nowPerf - lastVolumeSyncMsRef.current >= 250)) {
-                  lastVolumeSyncMsRef.current = nowPerf;
-                  mutableVolumeUpdate.time = c.time as Time;
-                  mutableVolumeUpdate.value = c.volume;
-                  mutableVolumeUpdate.color = isBull
-                    ? 'rgba(0, 229, 153, 0.22)'
-                    : 'rgba(255, 42, 85, 0.22)';
-                  volumeSeriesRef.current.update(mutableVolumeUpdate);
-                }
-                if (!isInspectingCrosshairRef.current && nowPerf - lastOhlcDomUpdateMsRef.current >= 33) {
-                  lastOhlcDomUpdateMsRef.current = nowPerf;
-                  updateOhlcHudDom(c);
-                }
-                return;
-              } catch {
-                // Fall through to rAF path if series needs resync
-              }
+          if (renderModeRef.current === 'turbo') {
+            if (isNewBar || !turboFrameLockedRef.current) {
+              turboPendingCandleRef.current = null;
+              turboFrameLockedRef.current = true;
+              commitTurboCandleNow(c, isNewBar);
+              scheduleTurboFrameUnlock();
             } else {
-              return;
+              turboPendingCandleRef.current = { ...c };
+              scheduleTurboFrameUnlock();
             }
+            return;
           }
 
           if (smoothRafIdRef.current === null && typeof window !== 'undefined') {
@@ -1887,6 +2077,10 @@ export const ChartContainer = memo(
             window.cancelAnimationFrame(smoothRafIdRef.current);
             smoothRafIdRef.current = null;
           }
+          if (turboFrameRafIdRef.current !== null && typeof window !== 'undefined') {
+            window.cancelAnimationFrame(turboFrameRafIdRef.current);
+            turboFrameRafIdRef.current = null;
+          }
           if (syncPrimitive) {
             try {
               candlestickSeries.detachPrimitive(syncPrimitive);
@@ -1916,10 +2110,23 @@ export const ChartContainer = memo(
           data-testid="chart-viewport"
           className="relative w-full h-full flex flex-col bg-[#06080D] overflow-hidden select-none"
         >
-          {/* Minimal Zero-Overhead Live 1-Minute Candle OHLCV Overlay */}
+          {/* 0ms Direct-DOM L1+L5 Live Order-Book Pressure Strip (shows bid/ask sweep before price breaks) */}
+          <div
+            aria-hidden="true"
+            className="w-full h-[3px] bg-rose-500/35 shrink-0 overflow-hidden z-20"
+            title="Live Order-Book Bid vs Ask Pressure"
+          >
+            <div
+              ref={bookGaugeFillRef}
+              className="h-full transition-[width] duration-75 ease-out"
+              style={{ width: '50%', backgroundColor: 'rgba(148, 163, 184, 0.55)' }}
+            />
+          </div>
+
+          {/* Minimal Zero-Overhead Live Candle OHLCV Overlay + Ultra-Fast 1S/5S/15S/1M Switcher */}
           <div
             data-testid="chart-ohlc-bar"
-            className="absolute top-2 left-2.5 z-20 hidden sm:flex items-center gap-2.5 bg-[#0A0E17]/85 border border-white/10 rounded-md px-2.5 py-1 font-mono text-[11px] text-slate-400 pointer-events-none"
+            className="absolute top-2.5 left-2.5 z-20 hidden sm:flex items-center gap-2 bg-[#0A0E17]/85 border border-white/10 rounded-md px-2 py-1 font-mono text-[11px] text-slate-400 pointer-events-none"
           >
             <span
               className={`font-extrabold tracking-wider ${
@@ -1927,9 +2134,31 @@ export const ChartContainer = memo(
               }`}
             >
               {symbol === 'XAUUSDT'
-                ? 'XAU/USDT · 1M FAST'
-                : 'BTC/USDT · 1M FAST'}
+                ? `XAU/USDT · ${chartTf.toUpperCase()}`
+                : `BTC/USDT · ${chartTf.toUpperCase()}`}
             </span>
+            <div
+              role="group"
+              aria-label="Chart Timeframe"
+              className="pointer-events-auto flex items-center bg-[#05070B] border border-white/10 rounded p-0.5 gap-0.5"
+            >
+              {(['1s', '5s', '15s', '1m'] as const).map((tf) => (
+                <button
+                  key={tf}
+                  type="button"
+                  data-testid={`tf-btn-${tf}`}
+                  onClick={() => handleSelectChartTf(tf)}
+                  className={`px-1.5 py-0.5 rounded text-[9.5px] font-extrabold uppercase transition-colors cursor-pointer ${
+                    chartTf === tf
+                      ? 'bg-[#FACC15] text-black'
+                      : 'text-slate-400 hover:text-white hover:bg-white/10'
+                  }`}
+                  title={`Switch to ${tf.toUpperCase()} live candles`}
+                >
+                  {tf}
+                </button>
+              ))}
+            </div>
             <span className="text-white/15">·</span>
             <span>
               O <strong ref={ohlcOpenRef} className="text-slate-200 tabular-nums">---</strong>
@@ -2043,8 +2272,22 @@ export const ChartContainer = memo(
             </button>
           </div>
 
-          {/* Mobile Compact Chart Controls (No-Wicks + Free Move) */}
-          <div className="sm:hidden absolute top-2 left-2 z-20 flex items-center gap-1.5">
+          {/* Mobile Compact Chart Controls (Timeframe + No-Wicks + Free Move) */}
+          <div className="sm:hidden absolute top-2.5 left-2 z-20 flex items-center gap-1">
+            <div className="flex items-center bg-[#0A0E17]/90 border border-white/15 rounded p-0.5 gap-0.5">
+              {(['1s', '5s', '15s', '1m'] as const).map((tf) => (
+                <button
+                  key={tf}
+                  type="button"
+                  onClick={() => handleSelectChartTf(tf)}
+                  className={`px-1.5 py-0.5 rounded font-mono text-[9.5px] font-extrabold uppercase ${
+                    chartTf === tf ? 'bg-[#FACC15] text-black' : 'text-slate-300'
+                  }`}
+                >
+                  {tf}
+                </button>
+              ))}
+            </div>
             <button
               type="button"
               data-testid="toggle-no-wicks-mobile-btn"
@@ -2304,12 +2547,14 @@ export const ChartContainer = memo(
             </div>
           )}
 
-          {/* Synchronized 2D Canvas Overlay for Crisp HTF Yellow Liquidity Rays */}
-          <canvas
-            ref={liquidityCanvasRef}
-            data-testid="liquidity-overlay-canvas"
-            className="absolute inset-0 w-full h-full z-15 pointer-events-none"
-          />
+          {/* Synchronized 2D Canvas Overlay for Crisp HTF Yellow Liquidity Rays (mounted only when enabled) */}
+          {hasLiquidityOverlay(symbol) && (
+            <canvas
+              ref={liquidityCanvasRef}
+              data-testid="liquidity-overlay-canvas"
+              className="absolute inset-0 w-full h-full z-15 pointer-events-none"
+            />
+          )}
 
           <div ref={chartContainerRef} className="w-full flex-1 h-full z-10 touch-none" />
         </div>

@@ -710,18 +710,24 @@ export function computeOrderBookLeadPrice(
     leadPrice = askPrice;
     isSellSweep = true;
     sweptQty = Math.round(Math.max(0.15, Math.min(8, safeAskQty * 0.15)) * 1000) / 1000;
-  } else if (prevBidPrice > 0 && prevAskPrice > 0 && spread >= 0.0195) {
-    // 2. Confirmed Full-Book Shift (both bid AND ask moved in same direction across a $0.02+ spread)
+  } else if (prevBidPrice > 0 && prevAskPrice > 0 && spread >= 0.005) {
+    // 2. Confirmed Full-Book Shift (both bid AND ask stepped in same direction — including Binance XAUUSDT's $0.01 spread!)
     const bothUp = bidPrice > prevBidPrice && askPrice > prevAskPrice;
     const bothDown = bidPrice < prevBidPrice && askPrice < prevAskPrice;
-    if (bothUp && microCents > lastKnownPrice) {
-      leadPrice = microCents;
-      isSellSweep = false;
-      sweptQty = Math.round(Math.max(0.12, Math.min(6, safeBidQty * 0.12)) * 1000) / 1000;
-    } else if (bothDown && microCents < lastKnownPrice) {
-      leadPrice = microCents;
-      isSellSweep = true;
-      sweptQty = Math.round(Math.max(0.12, Math.min(6, safeAskQty * 0.12)) * 1000) / 1000;
+    if (bothUp) {
+      const targetUp = pressure >= 0.12 ? askPrice : microCents;
+      if (targetUp > lastKnownPrice) {
+        leadPrice = targetUp;
+        isSellSweep = false;
+        sweptQty = Math.round(Math.max(0.12, Math.min(6, safeBidQty * 0.12)) * 1000) / 1000;
+      }
+    } else if (bothDown) {
+      const targetDown = pressure <= -0.12 ? bidPrice : microCents;
+      if (targetDown < lastKnownPrice) {
+        leadPrice = targetDown;
+        isSellSweep = true;
+        sweptQty = Math.round(Math.max(0.12, Math.min(6, safeAskQty * 0.12)) * 1000) / 1000;
+      }
     } else {
       // 3. Directional One-Sided Book Shift with L1+L5 Pressure Confirmation
       const oneSideUp =
@@ -1351,11 +1357,11 @@ export class TickEfficiencyTracker {
     const velocityUsdPerSec = absNet / Math.max(0.25, windowMs / 1000);
 
     return {
-      efficiencyRatio: Number(efficiencyRatio.toFixed(3)),
-      netMove: Number(netMove.toFixed(3)),
-      pathLength: Number(pathLength.toFixed(3)),
+      efficiencyRatio: Math.round(efficiencyRatio * 1000) / 1000,
+      netMove: Math.round(netMove * 1000) / 1000,
+      pathLength: Math.round(pathLength * 1000) / 1000,
       reversals,
-      velocityUsdPerSec: Number(velocityUsdPerSec.toFixed(2)),
+      velocityUsdPerSec: Math.round(velocityUsdPerSec * 100) / 100,
     };
   }
 
@@ -1452,10 +1458,10 @@ export class OrderFlowImbalanceTracker {
     }
 
     const ofiScore = absOfi > 0.01 ? Math.round((netOfi / absOfi) * 100) : 0;
-    const spreadRatio = this.emaSpread > 0 ? Number((this.currentSpread / this.emaSpread).toFixed(2)) : 1;
+    const spreadRatio = this.emaSpread > 0 ? Math.round((this.currentSpread / this.emaSpread) * 100) / 100 : 1;
     return {
       ofiScore: Math.max(-100, Math.min(100, ofiScore)),
-      spreadUsd: Number(this.currentSpread.toFixed(2)),
+      spreadUsd: Math.round(this.currentSpread * 100) / 100,
       spreadRatio,
     };
   }
@@ -1481,16 +1487,54 @@ const PEER_LABELS: Record<GoldVenueId, string> = {
 const PEER_IDS: Exclude<GoldVenueId, 'binance'>[] = ['bitget', 'gate', 'bybit', 'hyperliquid'];
 
 /**
+ * Fixed-capacity zero-allocation ring buffer for O(1) 1-second message Hz counting.
+ */
+class FastRateRing {
+  private buf: Float64Array;
+  private mask: number;
+  private head: number = 0;
+  private size: number = 0;
+
+  constructor(capacityPow2: number = 512) {
+    this.buf = new Float64Array(capacityPow2);
+    this.mask = capacityPow2 - 1;
+  }
+
+  public push(ts: number): void {
+    this.buf[this.head] = ts;
+    this.head = (this.head + 1) & this.mask;
+    if (this.size <= this.mask) this.size++;
+  }
+
+  public countWithin(nowMs: number, windowMs: number = 1000): number {
+    const cutoff = nowMs - windowMs;
+    let count = 0;
+    for (let i = 0; i < this.size; i++) {
+      const idx = (this.head - 1 - i) & this.mask;
+      if (this.buf[idx] < cutoff) break;
+      count++;
+    }
+    return count;
+  }
+
+  public clear(): void {
+    this.head = 0;
+    this.size = 0;
+  }
+}
+
+/**
  * Multi-Venue Gold Fair-Value & Anti-Fakeout Consensus Tracker.
  * Normalizes cross-venue basis (e.g. Hyperliquid USD vs USDT) via slow EMA and detects
- * single-venue stop-runs vs genuine multi-exchange institutional moves.
+ * single-venue stop-runs vs genuine multi-exchange institutional moves with zero O(N) shifts.
  */
 export class CrossVenueConsensusTracker {
   private binanceMid: number = 0;
   private binanceBid: number = 0;
   private binanceAsk: number = 0;
   private binanceLastMs: number = 0;
-  private binanceMsgs: number[] = [];
+  private binanceRate: FastRateRing = new FastRateRing(512);
+  private freshMidsScratch: number[] = [];
 
   private peers: Record<
     Exclude<GoldVenueId, 'binance'>,
@@ -1502,14 +1546,17 @@ export class CrossVenueConsensusTracker {
       basisOffset: number;
       basisInit: boolean;
       lastUpdateMs: number;
-      msgs: number[];
-      history: { t: number; normMid: number }[];
+      rate: FastRateRing;
+      histTimes: Float64Array;
+      histMids: Float64Array;
+      histHead: number;
+      histSize: number;
     }
   > = {
-    bitget: { connected: false, bid: 0, ask: 0, mid: 0, basisOffset: 0, basisInit: false, lastUpdateMs: 0, msgs: [], history: [] },
-    gate: { connected: false, bid: 0, ask: 0, mid: 0, basisOffset: 0, basisInit: false, lastUpdateMs: 0, msgs: [], history: [] },
-    bybit: { connected: false, bid: 0, ask: 0, mid: 0, basisOffset: 0, basisInit: false, lastUpdateMs: 0, msgs: [], history: [] },
-    hyperliquid: { connected: false, bid: 0, ask: 0, mid: 0, basisOffset: 0, basisInit: false, lastUpdateMs: 0, msgs: [], history: [] },
+    bitget: { connected: false, bid: 0, ask: 0, mid: 0, basisOffset: 0, basisInit: false, lastUpdateMs: 0, rate: new FastRateRing(256), histTimes: new Float64Array(256), histMids: new Float64Array(256), histHead: 0, histSize: 0 },
+    gate: { connected: false, bid: 0, ask: 0, mid: 0, basisOffset: 0, basisInit: false, lastUpdateMs: 0, rate: new FastRateRing(256), histTimes: new Float64Array(256), histMids: new Float64Array(256), histHead: 0, histSize: 0 },
+    bybit: { connected: false, bid: 0, ask: 0, mid: 0, basisOffset: 0, basisInit: false, lastUpdateMs: 0, rate: new FastRateRing(256), histTimes: new Float64Array(256), histMids: new Float64Array(256), histHead: 0, histSize: 0 },
+    hyperliquid: { connected: false, bid: 0, ask: 0, mid: 0, basisOffset: 0, basisInit: false, lastUpdateMs: 0, rate: new FastRateRing(256), histTimes: new Float64Array(256), histMids: new Float64Array(256), histHead: 0, histSize: 0 },
   };
 
   public setPeerConnected(id: Exclude<GoldVenueId, 'binance'>, connected: boolean): void {
@@ -1524,11 +1571,7 @@ export class CrossVenueConsensusTracker {
     this.binanceBid = bid > 0 ? bid : mid;
     this.binanceAsk = ask > 0 ? ask : mid;
     this.binanceLastMs = nowMs;
-    this.binanceMsgs.push(nowMs);
-    const cutoff = nowMs - 1000;
-    while (this.binanceMsgs.length > 0 && this.binanceMsgs[0] < cutoff) {
-      this.binanceMsgs.shift();
-    }
+    this.binanceRate.push(nowMs);
   }
 
   public updatePeer(id: Exclude<GoldVenueId, 'binance'>, bid: number, ask: number, nowMs: number): void {
@@ -1552,49 +1595,52 @@ export class CrossVenueConsensusTracker {
     }
 
     const normMid = mid + p.basisOffset;
-    p.history.push({ t: nowMs, normMid });
-    const histCutoff = nowMs - 4000;
-    while (p.history.length > 0 && p.history[0].t < histCutoff) {
-      p.history.shift();
-    }
-
-    p.msgs.push(nowMs);
-    const msgCutoff = nowMs - 1000;
-    while (p.msgs.length > 0 && p.msgs[0] < msgCutoff) {
-      p.msgs.shift();
-    }
+    p.histTimes[p.histHead] = nowMs;
+    p.histMids[p.histHead] = normMid;
+    p.histHead = (p.histHead + 1) & 255;
+    if (p.histSize < 256) p.histSize++;
+    p.rate.push(nowMs);
   }
 
-  public getConsensus(nowMs: number, binanceMoveUsd: number = 0): CrossVenueConsensus {
-    const venues: VenueQuote[] = [
-      {
-        id: 'binance',
-        label: PEER_LABELS.binance,
-        connected: this.binanceLastMs > 0 && nowMs - this.binanceLastMs < 3500,
-        bid: this.binanceBid,
-        ask: this.binanceAsk,
-        mid: this.binanceMid,
-        normalizedMid: this.binanceMid,
-        basisOffset: 0,
-        deltaVsBinance: 0,
-        hz: this.binanceMsgs.length,
-        lastUpdateMs: this.binanceLastMs,
-        isStale: this.binanceLastMs === 0 || nowMs - this.binanceLastMs > 3500,
-      },
-    ];
+  public getConsensus(
+    nowMs: number,
+    binanceMoveUsd: number = 0,
+    includeVenues: boolean = true
+  ): CrossVenueConsensus {
+    const venues: VenueQuote[] = includeVenues
+      ? [
+          {
+            id: 'binance',
+            label: PEER_LABELS.binance,
+            connected: this.binanceLastMs > 0 && nowMs - this.binanceLastMs < 3500,
+            bid: this.binanceBid,
+            ask: this.binanceAsk,
+            mid: this.binanceMid,
+            normalizedMid: this.binanceMid,
+            basisOffset: 0,
+            deltaVsBinance: 0,
+            hz: this.binanceRate.countWithin(nowMs, 1000),
+            lastUpdateMs: this.binanceLastMs,
+            isStale: this.binanceLastMs === 0 || nowMs - this.binanceLastMs > 3500,
+          },
+        ]
+      : [];
 
-    const freshMids: number[] = [];
+    const freshMids = this.freshMidsScratch;
+    freshMids.length = 0;
     if (this.binanceMid > 0) freshMids.push(this.binanceMid);
 
     let activePeerCount = 0;
     let confirmingLongCount = 0;
     let confirmingShortCount = 0;
 
-    for (const id of PEER_IDS) {
+    for (let pi = 0; pi < PEER_IDS.length; pi++) {
+      const id = PEER_IDS[pi];
       const p = this.peers[id];
       const isStale = !p.connected || p.lastUpdateMs === 0 || nowMs - p.lastUpdateMs > 3500 || p.mid <= 0;
       const normMid = p.mid > 0 ? p.mid + p.basisOffset : 0;
-      const deltaVsBinance = normMid > 0 && this.binanceMid > 0 ? Number((normMid - this.binanceMid).toFixed(2)) : 0;
+      const deltaVsBinance =
+        normMid > 0 && this.binanceMid > 0 ? Math.round((normMid - this.binanceMid) * 100) / 100 : 0;
 
       if (!isStale && normMid > 0) {
         activePeerCount++;
@@ -1602,9 +1648,12 @@ export class CrossVenueConsensusTracker {
 
         const target2s = nowMs - 2000;
         let oldNorm = normMid;
-        for (let i = 0; i < p.history.length; i++) {
-          if (p.history[i].t >= target2s) {
-            oldNorm = p.history[i].normMid;
+        for (let i = 0; i < p.histSize; i++) {
+          const idx = (p.histHead - 1 - i) & 255;
+          const t = p.histTimes[idx];
+          if (t >= target2s) {
+            oldNorm = p.histMids[idx];
+          } else {
             break;
           }
         }
@@ -1613,33 +1662,41 @@ export class CrossVenueConsensusTracker {
         if (move2s <= -0.12 || deltaVsBinance <= -0.12) confirmingShortCount++;
       }
 
-      const msgCutoff = nowMs - 1000;
-      while (p.msgs.length > 0 && p.msgs[0] < msgCutoff) p.msgs.shift();
-
-      venues.push({
-        id,
-        label: PEER_LABELS[id],
-        connected: p.connected,
-        bid: p.bid,
-        ask: p.ask,
-        mid: p.mid,
-        normalizedMid: Number(normMid.toFixed(2)),
-        basisOffset: Number(p.basisOffset.toFixed(2)),
-        deltaVsBinance,
-        hz: p.msgs.length,
-        lastUpdateMs: p.lastUpdateMs,
-        isStale,
-      });
+      if (includeVenues) {
+        venues.push({
+          id,
+          label: PEER_LABELS[id],
+          connected: p.connected,
+          bid: p.bid,
+          ask: p.ask,
+          mid: p.mid,
+          normalizedMid: Math.round(normMid * 100) / 100,
+          basisOffset: Math.round(p.basisOffset * 100) / 100,
+          deltaVsBinance,
+          hz: p.rate.countWithin(nowMs, 1000),
+          lastUpdateMs: p.lastUpdateMs,
+          isStale,
+        });
+      }
     }
 
-    freshMids.sort((a, b) => a - b);
+    // Insertion sort on <=5 elements (zero comparator overhead)
+    for (let i = 1; i < freshMids.length; i++) {
+      const key = freshMids[i];
+      let j = i - 1;
+      while (j >= 0 && freshMids[j] > key) {
+        freshMids[j + 1] = freshMids[j];
+        j--;
+      }
+      freshMids[j + 1] = key;
+    }
     const fairValuePrice =
       freshMids.length > 0
-        ? Number(freshMids[Math.floor(freshMids.length / 2)].toFixed(2))
+        ? Math.round(freshMids[freshMids.length >> 1] * 100) / 100
         : this.binanceMid;
     const leadDeltaUsd =
       this.binanceMid > 0 && fairValuePrice > 0
-        ? Number((fairValuePrice - this.binanceMid).toFixed(2))
+        ? Math.round((fairValuePrice - this.binanceMid) * 100) / 100
         : 0;
 
     const direction: 'LONG' | 'SHORT' | 'NEUTRAL' =
@@ -1672,7 +1729,7 @@ export class CrossVenueConsensusTracker {
     this.binanceBid = 0;
     this.binanceAsk = 0;
     this.binanceLastMs = 0;
-    this.binanceMsgs = [];
+    this.binanceRate.clear();
     for (const id of PEER_IDS) {
       this.peers[id].bid = 0;
       this.peers[id].ask = 0;
@@ -1680,8 +1737,9 @@ export class CrossVenueConsensusTracker {
       this.peers[id].basisOffset = 0;
       this.peers[id].basisInit = false;
       this.peers[id].lastUpdateMs = 0;
-      this.peers[id].msgs = [];
-      this.peers[id].history = [];
+      this.peers[id].rate.clear();
+      this.peers[id].histHead = 0;
+      this.peers[id].histSize = 0;
     }
   }
 }
@@ -1734,8 +1792,8 @@ export class TradeRoyaleGhostTracker {
     this.currentGhostPrice = ghost;
 
     return {
-      ghostPrice: Number(ghost.toFixed(2)),
-      edgeUsd: Number((livePrice - ghost).toFixed(2)),
+      ghostPrice: Math.round(ghost * 100) / 100,
+      edgeUsd: Math.round((livePrice - ghost) * 100) / 100,
     };
   }
 

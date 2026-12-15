@@ -1360,6 +1360,39 @@ test('MarketStreamManager rejects >100k stale Binance shard updateIds and heals 
   );
 });
 
+test('computeOrderBookLeadPrice reacts immediately on $0.01 spread book shifts and CrossVenueConsensusTracker supports zero-alloc fast mode', async () => {
+  const { computeOrderBookLeadPrice, CrossVenueConsensusTracker } = await import('./engine');
+
+  // 1. Standard Binance XAUUSDT $0.01 spread dual-quote step UP (3713.17/3713.18 -> 3713.18/3713.19) with last=3713.18
+  const centUp = computeOrderBookLeadPrice(3713.18, 28, 3713.19, 4, 3713.18, 3713.17, 3713.18, 60, 12);
+  assert.equal(centUp.leadPrice, 3713.19, '$0.01 spread dual-quote step UP must advance immediately to ask');
+  assert.equal(centUp.isSellSweep, false);
+
+  // 2. Standard Binance XAUUSDT $0.01 spread dual-quote step DOWN (3713.18/3713.19 -> 3713.17/3713.18) with last=3713.18
+  const centDown = computeOrderBookLeadPrice(3713.17, 4, 3713.18, 28, 3713.18, 3713.18, 3713.19, 12, 60);
+  assert.equal(centDown.leadPrice, 3713.17, '$0.01 spread dual-quote step DOWN must advance immediately to bid');
+  assert.equal(centDown.isSellSweep, true);
+
+  // 3. CrossVenueConsensusTracker fast path (includeVenues=false) avoids venues allocation while preserving consensus math
+  const cv = new CrossVenueConsensusTracker();
+  const t = 1797300000000;
+  cv.updateBinance(3713.0, 3712.99, 3713.01, t);
+  cv.updatePeer('gate', 3712.69, 3712.71, t);
+  cv.updatePeer('bitget', 3712.19, 3712.21, t);
+  cv.updatePeer('gate', 3712.99, 3713.01, t + 100);
+  cv.updatePeer('bitget', 3712.49, 3712.51, t + 100);
+
+  const fast = cv.getConsensus(t + 120, 0.3, false);
+  assert.equal(fast.venues.length, 0, 'Fast path must skip venues[] allocation when drawer is closed');
+  assert.equal(fast.activePeerCount, 2);
+  assert.equal(fast.confirmingLongCount, 2);
+
+  const full = cv.getConsensus(t + 120, 0.3, true);
+  assert.equal(full.venues.length, 5, 'Full path must populate all 5 venue rows for Radar drawer');
+  assert.equal(full.venues[0].hz, 1);
+});
+
+
 
 
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   BookTicker,
   Candle,
@@ -43,7 +43,9 @@ import {
 import { AudioSniperEngine } from './utils/audio';
 import { UnifiedHeader, UnifiedHeaderRef } from './components/UnifiedHeader';
 import { ChartContainer, ChartContainerRef } from './components/ChartContainer';
-import { RightTelemetryPanel } from './components/RightTelemetryPanel';
+const RightTelemetryPanel = lazy(() =>
+  import('./components/RightTelemetryPanel').then((m) => ({ default: m.RightTelemetryPanel }))
+);
 
 const EMPTY_LIQUIDITY_STATE: LiquidityState = {
   pools: [],
@@ -385,7 +387,8 @@ export default function App() {
       configRef.current.symbol === targetSymbol
         ? ringBufferRef.current.getLatestPrice() || lastSpotPriceRef.current || 0
         : 0;
-    fetchHistoricalBootstrap(targetSymbol, liveAnchor).then((candles) => {
+
+    const applyFetched = (candles: Candle[], shouldFit: boolean) => {
       if (candles.length === 0) return;
       prewarmedCandlesRef.current[targetSymbol] = candles;
       if (hasLiquidityOverlay(targetSymbol)) {
@@ -404,8 +407,31 @@ export default function App() {
           ? candleManagerRef.current.mergeHistoricalCandles(candles)
           : (candleManagerRef.current.setCandles(candles), candleManagerRef.current.getCandles());
 
-      applyCandlesToActiveChart(merged, forceFit);
+      applyCandlesToActiveChart(merged, shouldFit);
       persistCurrentSession();
+    };
+
+    // 2-Stage Instant Bootstrap for Gold: fetch fast 90-bar window (~9KB) first for instant chart paint,
+    // then lazily backfill the full 1,440-bar 24h history in the background without blocking startup.
+    if (isGoldSymbol(targetSymbol)) {
+      fetchHistoricalBootstrap(targetSymbol, liveAnchor, 90).then((fastCandles) => {
+        applyFetched(fastCandles, forceFit);
+        setTimeout(() => {
+          if (configRef.current.symbol !== targetSymbol) return;
+          const anchor =
+            ringBufferRef.current.getLatestPrice() ||
+            fastCandles[fastCandles.length - 1]?.close ||
+            liveAnchor;
+          fetchHistoricalBootstrap(targetSymbol, anchor, 1440).then((fullCandles) => {
+            applyFetched(fullCandles, false);
+          });
+        }, 1500);
+      });
+      return;
+    }
+
+    fetchHistoricalBootstrap(targetSymbol, liveAnchor).then((candles) => {
+      applyFetched(candles, forceFit);
     });
   };
 
@@ -624,19 +650,23 @@ export default function App() {
     }
 
     syncHistoricalCandles(initialSymbol, true);
-    fetchHistoricalBootstrap(secondarySymbol).then((secondaryCandles) => {
-      if (secondaryCandles.length > 0) {
-        prewarmedCandlesRef.current[secondarySymbol] = secondaryCandles;
-        if (hasLiquidityOverlay(secondarySymbol)) {
-          const anchor = secondaryCandles[secondaryCandles.length - 1]?.close || 4131.5;
-          syncGoldHtfCandles(anchor);
-        } else {
-          persistCurrentSession();
+    // Defer secondary symbol pre-warm so active XAUUSDT startup gets 100% of network & CPU
+    const secondaryTimer = setTimeout(() => {
+      fetchHistoricalBootstrap(secondarySymbol).then((secondaryCandles) => {
+        if (secondaryCandles.length > 0) {
+          prewarmedCandlesRef.current[secondarySymbol] = secondaryCandles;
+          if (hasLiquidityOverlay(secondarySymbol)) {
+            const anchor = secondaryCandles[secondaryCandles.length - 1]?.close || 4131.5;
+            syncGoldHtfCandles(anchor);
+          } else {
+            persistCurrentSession();
+          }
+        } else if (hasLiquidityOverlay(secondarySymbol)) {
+          syncGoldHtfCandles(4131.5);
         }
-      } else if (hasLiquidityOverlay(secondarySymbol)) {
-        syncGoldHtfCandles(4131.5);
-      }
-    });
+      });
+    }, 4000);
+    return () => clearTimeout(secondaryTimer);
   }, []);
 
   // Sync audio engine state with persisted config
@@ -652,76 +682,80 @@ export default function App() {
     atr1m: 0.9,
   });
 
-  const computeMicrostructure = useCallback((nowMs: number, price: number): GoldMicrostructureState => {
-    const localNow = Date.now();
-    const cfg = configRef.current;
-    const eff = efficiencyTrackerRef.current.compute(localNow, 2000);
-    const ofi = ofiTrackerRef.current.computeOfi(localNow, 1500);
-    const consensus = consensusTrackerRef.current.getConsensus(localNow, eff.netMove);
-    const closing = computeClosingPressure(bookTickerRef.current);
-    const preMoveLead = computePreMoveLead(
-      ofi.ofiScore,
-      consensus.leadDeltaUsd,
-      closing.bidImbalancePct,
-      consensus.activePeerCount
-    );
-    const ghost = ghostTrackerRef.current.update(
-      nowMs,
-      price,
-      ringBufferRef.current,
-      cfg.lagSeconds
-    );
+  const computeMicrostructure = useCallback(
+    (nowMs: number, price: number, includeVenues: boolean = false): GoldMicrostructureState => {
+      const localNow = Date.now();
+      const cfg = configRef.current;
+      const eff = efficiencyTrackerRef.current.compute(localNow, 2000);
+      const ofi = ofiTrackerRef.current.computeOfi(localNow, 1500);
+      const consensus = consensusTrackerRef.current.getConsensus(localNow, eff.netMove, includeVenues);
+      const closing = computeClosingPressure(bookTickerRef.current);
+      const preMoveLead = computePreMoveLead(
+        ofi.ofiScore,
+        consensus.leadDeltaUsd,
+        closing.bidImbalancePct,
+        consensus.activePeerCount
+      );
+      const ghost = ghostTrackerRef.current.update(
+        nowMs,
+        price,
+        ringBufferRef.current,
+        cfg.lagSeconds
+      );
 
-    const candles = candleManagerRef.current.getCandles();
-    const lastCandle = candles.length > 0 ? candles[candles.length - 1] : null;
-    const atrCache = atrCacheRef.current;
-    let atr1m = atrCache.atr1m;
-    if (
-      lastCandle &&
-      (candles.length !== atrCache.len ||
-        lastCandle.time !== atrCache.time ||
-        lastCandle.high !== atrCache.high ||
-        lastCandle.low !== atrCache.low)
-    ) {
-      let atrSum = 0;
-      let atrCount = 0;
-      const start = Math.max(0, candles.length - 14);
-      for (let i = start; i < candles.length; i++) {
-        const c = candles[i];
-        const prevClose = i > 0 ? candles[i - 1].close : c.open;
-        const tr = Math.max(c.high - c.low, Math.abs(c.high - prevClose), Math.abs(c.low - prevClose));
-        atrSum += tr;
-        atrCount++;
+      const candles = candleManagerRef.current.getCandles();
+      const lastCandle = candles.length > 0 ? candles[candles.length - 1] : null;
+      const atrCache = atrCacheRef.current;
+      let atr1m = atrCache.atr1m;
+      if (
+        lastCandle &&
+        (candles.length !== atrCache.len ||
+          lastCandle.time !== atrCache.time ||
+          lastCandle.high !== atrCache.high ||
+          lastCandle.low !== atrCache.low)
+      ) {
+        let atrSum = 0;
+        let atrCount = 0;
+        const start = Math.max(0, candles.length - 14);
+        for (let i = start; i < candles.length; i++) {
+          const c = candles[i];
+          const prevClose = i > 0 ? candles[i - 1].close : c.open;
+          const tr = Math.max(c.high - c.low, Math.abs(c.high - prevClose), Math.abs(c.low - prevClose));
+          atrSum += tr;
+          atrCount++;
+        }
+        atr1m = atrCount > 0 ? Math.round((atrSum / atrCount) * 100) / 100 : 0.9;
+        atrCache.len = candles.length;
+        atrCache.time = lastCandle.time;
+        atrCache.high = lastCandle.high;
+        atrCache.low = lastCandle.low;
+        atrCache.atr1m = atr1m;
       }
-      atr1m = atrCount > 0 ? Number((atrSum / atrCount).toFixed(2)) : 0.9;
-      atrCache.len = candles.length;
-      atrCache.time = lastCandle.time;
-      atrCache.high = lastCandle.high;
-      atrCache.low = lastCandle.low;
-      atrCache.atr1m = atr1m;
-    }
-    const volatilityRegime: GoldMicrostructureState['volatilityRegime'] =
-      atr1m >= 3.2 ? 'EXTREME' : atr1m >= 2.0 ? 'HIGH' : atr1m >= 0.8 ? 'NORMAL' : 'CALM';
-    const effectiveThreshold = cfg.adaptiveAtrThreshold !== false
-      ? Number(Math.max(cfg.gapThreshold, Math.min(cfg.gapThreshold * 2.2, atr1m * 0.85)).toFixed(2))
-      : cfg.gapThreshold;
+      const volatilityRegime: GoldMicrostructureState['volatilityRegime'] =
+        atr1m >= 3.2 ? 'EXTREME' : atr1m >= 2.0 ? 'HIGH' : atr1m >= 0.8 ? 'NORMAL' : 'CALM';
+      const effectiveThreshold =
+        cfg.adaptiveAtrThreshold !== false
+          ? Math.round(Math.max(cfg.gapThreshold, Math.min(cfg.gapThreshold * 2.2, atr1m * 0.85)) * 100) / 100
+          : cfg.gapThreshold;
 
-    return {
-      efficiencyRatio: eff.efficiencyRatio,
-      reversals2s: eff.reversals,
-      velocityUsdPerSec: eff.velocityUsdPerSec,
-      ofiScore: ofi.ofiScore,
-      spreadUsd: ofi.spreadUsd,
-      spreadRatio: ofi.spreadRatio,
-      atr1m,
-      volatilityRegime,
-      effectiveThreshold,
-      tradeRoyaleGhostPrice: ghost.ghostPrice,
-      tradeRoyaleEdgeUsd: ghost.edgeUsd,
-      consensus,
-      preMoveLead,
-    };
-  }, []);
+      return {
+        efficiencyRatio: eff.efficiencyRatio,
+        reversals2s: eff.reversals,
+        velocityUsdPerSec: eff.velocityUsdPerSec,
+        ofiScore: ofi.ofiScore,
+        spreadUsd: ofi.spreadUsd,
+        spreadRatio: ofi.spreadRatio,
+        atr1m,
+        volatilityRegime,
+        effectiveThreshold,
+        tradeRoyaleGhostPrice: ghost.ghostPrice,
+        tradeRoyaleEdgeUsd: ghost.edgeUsd,
+        consensus,
+        preMoveLead,
+      };
+    },
+    []
+  );
 
   // Initialize WebSockets and Zero-Latency Data Pipeline (inside Dedicated Web Worker)
   useEffect(() => {
@@ -782,6 +816,7 @@ export default function App() {
             } else {
               chartRef.current?.updateCurrentCandle(candle);
             }
+            chartRef.current?.pushLiveTick?.(timeMs, price, isBookLead ? 0 : qty);
 
             // 0ms Direct DOM Readout powered by Wasm gap kernel & 1.8s TradeRoyale Lead Window
             const refPrice = computeEffectiveLeadReferencePrice(
@@ -799,17 +834,17 @@ export default function App() {
               lastExchangeLatencyRef.current
             );
 
-            // 0ms Event-Driven Signal Evaluation Fast-Path
+            // 0ms Event-Driven Signal Evaluation Fast-Path (fires immediately on real moves, skips calm-tick CPU burn)
             const isNeutral = lastSignalTypeRef.current === 'NEUTRAL';
             const evalElapsed = localNow - lastZeroMsEvalRef.current;
+            const nearTrigger = Math.abs(instantGap) >= configRef.current.gapThreshold * 0.65;
             const shouldEval = isNeutral
-              ? (Math.abs(instantGap) >= configRef.current.gapThreshold * 0.85 && evalElapsed >= 4) ||
-                evalElapsed >= 16
-              : evalElapsed >= 25;
+              ? (nearTrigger && evalElapsed >= 8) || evalElapsed >= 80
+              : evalElapsed >= 35;
             if (shouldEval) {
               lastZeroMsEvalRef.current = localNow;
               const isGold = isGoldSymbol(activeSymbol);
-              const micro = isGold ? computeMicrostructure(timeMs, price) : undefined;
+              const micro = isGold ? computeMicrostructure(timeMs, price, false) : undefined;
               const deltaStats = deltaTrackerRef.current.computeStats(timeMs);
               const evaluated = signalEvaluatorRef.current.evaluate(
                 timeMs,
@@ -1010,7 +1045,9 @@ export default function App() {
       );
 
       const isGold = isGoldSymbol(configRef.current.symbol);
-      const micro = isGold && curPrice > 0 ? computeMicrostructure(exchangeNow, curPrice) : undefined;
+      const drawerVisibleNow = isDrawerOpenRef.current;
+      const micro =
+        isGold && curPrice > 0 ? computeMicrostructure(exchangeNow, curPrice, drawerVisibleNow) : undefined;
       const ghostOrDelayedPrice =
         isGold && configRef.current.showTradeRoyaleGhost !== false && micro && micro.tradeRoyaleGhostPrice > 0
           ? micro.tradeRoyaleGhostPrice
@@ -1199,17 +1236,19 @@ export default function App() {
 
         {isDrawerOpen && (
           <aside className="absolute inset-y-0 right-0 sm:static z-30 w-80 sm:w-96 h-full bg-[#080B11] border-l border-white/10 p-3 flex flex-col shadow-2xl shrink-0">
-            <RightTelemetryPanel
-              config={config}
-              onChangeConfig={handleConfigChange}
-              signalState={signalState}
-              telemetry={telemetry}
-              onTriggerImpulse={handleTriggerImpulse}
-              onTriggerSweepDrill={handleTriggerSweepDrill}
-              onToggleSimulation={handleToggleSimulation}
-              onResetSession={handleResetSession}
-              onClose={handleCloseDrawer}
-            />
+            <Suspense fallback={null}>
+              <RightTelemetryPanel
+                config={config}
+                onChangeConfig={handleConfigChange}
+                signalState={signalState}
+                telemetry={telemetry}
+                onTriggerImpulse={handleTriggerImpulse}
+                onTriggerSweepDrill={handleTriggerSweepDrill}
+                onToggleSimulation={handleToggleSimulation}
+                onResetSession={handleResetSession}
+                onClose={handleCloseDrawer}
+              />
+            </Suspense>
           </aside>
         )}
       </main>

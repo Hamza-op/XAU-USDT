@@ -266,20 +266,25 @@ export async function fetchRecentKlinesBackfill(
 
 export async function fetchHistoricalBootstrap(
   symbol: MarketSymbol = 'BTCUSDT',
-  anchorPrice: number = 0
+  anchorPrice: number = 0,
+  limitOverride?: number
 ): Promise<Candle[]> {
   const isGold = isGoldSymbol(symbol);
-  const maxCandles = isGold ? 1440 : 240; // 1,440 1m candles = 24 hours (1 full day) for Gold
+  const maxCandles = limitOverride
+    ? Math.max(30, Math.min(1440, Math.round(limitOverride)))
+    : isGold
+    ? 1440
+    : 240; // 1,440 1m candles = 24 hours (1 full day) for Gold
 
   const primaryEndpoints = isGold
     ? [
-        'https://fapi.binance.com/fapi/v1/klines?symbol=XAUUSDT&interval=1m&limit=1440',
+        `https://fapi.binance.com/fapi/v1/klines?symbol=XAUUSDT&interval=1m&limit=${maxCandles}`,
       ]
     : [
-        'https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=1m&limit=240',
-        'https://fapi.binance.com/fapi/v1/klines?symbol=BTCUSDT&interval=1m&limit=240',
-        'https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1m&limit=240',
-        'https://api1.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1m&limit=240',
+        `https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=1m&limit=${maxCandles}`,
+        `https://fapi.binance.com/fapi/v1/klines?symbol=BTCUSDT&interval=1m&limit=${maxCandles}`,
+        `https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1m&limit=${maxCandles}`,
+        `https://api1.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1m&limit=${maxCandles}`,
       ];
 
   const secondaryGoldEndpoints = [
@@ -2047,6 +2052,21 @@ export class WorkerStreamBridge {
           const msg = ev.data;
           if (!msg || !msg.type) return;
           if (msg.type === 'tick') {
+            if (msg.bookTicker) {
+              this.callbacks.onBookTicker(msg.bookTicker, msg.bookSource || msg.source);
+            }
+            if (msg.depth) {
+              const d = msg.depth;
+              this.callbacks.onDepthSnapshot?.(
+                d.bidPrice,
+                d.bidQty,
+                d.askPrice,
+                d.askQty,
+                d.bidDepth5,
+                d.askDepth5,
+                d.timeMs
+              );
+            }
             this.callbacks.onTradeTick(
               msg.timeMs,
               msg.price,
@@ -2055,6 +2075,17 @@ export class WorkerStreamBridge {
               msg.source,
               msg.exchangeTimeMs,
               msg.isBookLead
+            );
+          } else if (msg.type === 'bookDepth') {
+            this.callbacks.onBookTicker(msg.bookTicker, msg.source);
+            this.callbacks.onDepthSnapshot?.(
+              msg.bookTicker.bidPrice,
+              msg.bookTicker.bidQty,
+              msg.bookTicker.askPrice,
+              msg.bookTicker.askQty,
+              msg.bidDepth5,
+              msg.askDepth5,
+              msg.timeMs
             );
           } else if (msg.type === 'book') {
             this.callbacks.onBookTicker(msg.bookTicker, msg.source);
